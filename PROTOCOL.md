@@ -1,0 +1,200 @@
+# toolboxd / toolbox-shell protocol
+
+Version 1 over a Unix stream socket. The server (`toolboxd`) chooses the
+container and backend command; the client (`toolbox-shell`) only supplies
+terminal geometry, an allowlisted environment, stdin bytes, resizes and
+signals.
+
+## Transport and security
+
+- Unix domain socket, `SOCK_STREAM`, created by `toolboxd` with mode `0600`
+  in a directory controlled by the user (default
+  `$XDG_RUNTIME_DIR/toolbox.sock`).
+- On every accepted connection the server checks peer credentials with
+  `SO_PEERCRED`. The peer UID must equal the daemon's configured allowed UID
+  (the current user). Otherwise the server sends an `Error` frame with code
+  `permission` and closes the connection.
+- The socket path is removed at orderly daemon shutdown. An existing stale
+  socket owned by the current user is replaced at startup; a non-socket file
+  or a socket owned by another user is never replaced.
+- No client-controlled command, argv or container name exists in the
+  protocol. The server's configured default container is the only scope.
+- Environment variables are limited to an allowlist; `SNAP*` and `LD_*`
+  variables are scrubbed from the daemon environment before spawning the
+  child.
+- All frame sizes and fields are bounded (see limits below).
+
+## Framing
+
+Every frame is:
+
+```
+uint32 payload_length (big endian)
+uint8  message_type
+byte   payload[payload_length]
+```
+
+- Maximum frame payload: 65,536 bytes. Larger lengths are rejected before
+  allocating the payload.
+- Unknown message types are rejected.
+- Truncated headers/payloads close the connection (a protocol error may be
+  sent if the stream is still open).
+- A single connection carries one handshake and one session.
+
+## Message types
+
+| ID | Name       | Direction | Payload |
+|----|------------|-----------|---------|
+| 1  | `Hello`    | C -> S    | `uint16 version` |
+| 2  | `HelloAck` | S -> C    | `uint16 version` |
+| 3  | `Start`    | C -> S    | `uint16 rows, cols, xpixel, ypixel; uint16 envCount; env entries` |
+| 4  | `Started`  | S -> C    | `uint16 nameLen; byte name[nameLen]` (configured container) |
+| 5  | `Data`     | both      | 0..32,768 raw bytes (PTY/stdin stream) |
+| 6  | `Resize`   | C -> S    | `uint16 rows, cols, xpixel, ypixel` |
+| 7  | `EOF`      | C -> S    | empty |
+| 8  | `Signal`   | C -> S    | `uint8 signal` |
+| 9  | `Exit`     | S -> C    | `int32 exitCode; int32 signal` |
+| 10 | `Error`    | S -> C    | `uint16 code; UTF-8 text (0..512 bytes)` |
+| 11 | `Close`    | C -> S    | empty |
+
+All integers are big endian. `uint16`/`uint32`/`int32` fields are fixed
+width.
+
+### `Start` environment entries
+
+`envCount` is at most 32. Each entry is:
+
+```
+uint16 keyLen
+uint16 valLen
+byte   key[keyLen]
+byte   value[valLen]
+```
+
+Rules, enforced by both sides:
+
+- `key` must match `^(TERM|COLORTERM|LANG|LC_[A-Za-z0-9_]+)$`, length 1..64.
+- `value` is valid UTF-8, contains no NUL, length 0..1024.
+- Duplicate keys are rejected.
+- Trailing bytes in the payload are rejected.
+- Keys outside the allowlist (for example `LD_PRELOAD`, `SNAP_NAME`, `PATH`,
+  `HOME`) are rejected with `Error` code `bad_request`.
+
+The server builds the child environment from its own environment with every
+key starting with `SNAP` or `LD_` removed, then overlays the client's
+allowlisted variables (client values win for the same key).
+
+### Terminal geometry
+
+- `rows` and `cols` are at most 4096; pixel dimensions are `uint16` and may
+  be 0.
+- `Start` carries the initial size, applied to the PTY slave before the
+  child is started.
+- `Resize` updates the PTY master with `TIOCSWINSZ`, so the kernel delivers
+  `SIGWINCH` to the child's foreground process group.
+- Out-of-range sizes are rejected as a protocol error.
+
+### Signals
+
+`Signal` carries one byte and accepts only:
+
+| Number | Signal |
+|--------|--------|
+| 1      | SIGHUP |
+| 2      | SIGINT |
+| 3      | SIGQUIT |
+| 15     | SIGTERM |
+| 20     | SIGTSTP |
+
+The server sends the signal to the child's process group (`kill(-pid, sig)`).
+No other signals are accepted.
+
+### Exit status
+
+`Exit` is sent once by the server after the child has exited and the PTY
+output has been drained:
+
+- Normal exit: `exitCode` in 0..255, `signal` = 0.
+- Signal termination: `exitCode` = 0, `signal` = terminating signal number
+  (1..64). Clients propagate `128 + signal`.
+
+After writing `Exit`, the server closes the connection. `Exit` is always the
+last session frame from the server; output data is sent before it.
+
+### Errors
+
+`Error` codes:
+
+| Code | Name          | Meaning |
+|------|---------------|---------|
+| 1    | `protocol`    | malformed frame, unexpected message, invalid payload |
+| 2    | `version`     | unsupported protocol version |
+| 3    | `bad_request` | invalid Start request, environment or container |
+| 4    | `permission`  | peer UID rejected or credentials unavailable |
+| 5    | `backend`     | backend command could not be started |
+| 6    | `busy`        | session limit reached |
+| 7    | `internal`    | internal server failure |
+| 8    | `shutdown`    | daemon is shutting down |
+
+Error text is sanitized to valid UTF-8 and truncated to 512 bytes.
+
+## State machine
+
+```
+client                                  server
+  |-- Hello(version=1) ----------------->|
+  |<------------------- HelloAck(1) -----|   (version mismatch: Error(version) + close)
+  |-- Start(winsize, env) -------------->|
+  |                                       |   validate, spawn backend on server PTY
+  |<------------------- Started(container)|  (failure: Error + close)
+  |<------------------- Data ------------|   (stdout+stderr from PTY)
+  |-- Data ----------------------------->|   (stdin to PTY)
+  |-- Resize --------------------------->|   (TIOCSWINSZ -> SIGWINCH)
+  |-- EOF ------------------------------>|   (half-close stdin; output continues)
+  |-- Signal --------------------------->|   (forward allowed signal to child pgrp)
+  |-- Close ---------------------------->|   (request orderly session termination)
+  |<------------------- Data/Error -----|
+  |<------------------- Exit ------------|
+  |<------------------- EOF/close -------|
+```
+
+Handshake (`Hello`/`HelloAck` and `Start`/`Started`) is bounded by a server
+handshake timeout (default 5 seconds).
+
+### Half-close and EOF
+
+- Client `EOF` means the client will send no more stdin data. The server
+  ignores later `Data` frames on that connection and keeps relaying PTY
+  output.
+- If the PTY line discipline is in canonical mode, the server writes the
+  current `VEOF` character (normally `^D`) to the PTY once so blocked
+  canonical readers observe EOF. In non-canonical mode (for example a
+  readline-enabled shell), only relay input is closed.
+- The client sends `EOF` when its stdin returns end-of-file, but keeps the
+  socket open and continues reading until `Exit` and transport EOF, so
+  trailing output and exit status are not lost.
+
+### Termination and disconnect
+
+- On client `Close`, transport disconnect, protocol violation, or daemon
+  shutdown with an active child, the server sends `SIGHUP` to the child's
+  process group, then `SIGTERM` after the terminate grace period, then
+  `SIGKILL`, reaping the child and closing the PTY.
+- The daemon stays running after a session ends or a client disconnects and
+  accepts new connections. Daemon shutdown closes the listener, terminates
+  active sessions, removes the socket and exits.
+- If a child exits while a background process still holds the PTY slave open,
+  output draining stops after the drain timeout and the session still ends
+  with `Exit`.
+
+## Limits summary
+
+- Frame payload: 65,536 bytes.
+- `Data` payload: 32,768 bytes per direction.
+- `Start` env: 32 variables, key <=64 bytes, value <=1024 bytes.
+- Terminal: rows/cols <=4096, pixel fields `uint16`.
+- Error text: 512 bytes.
+- Container name: 1..64 bytes matching
+  `^[a-zA-Z0-9]+([._-][a-zA-Z0-9]+)*$`.
+- Concurrent sessions: server-configurable (default 16); excess connections
+  receive `Error(busy)` and are closed.
