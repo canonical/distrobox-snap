@@ -196,3 +196,73 @@ index fc90148..17054c6 100644
  	if err != nil {
  		return nil, nil, fmt.Errorf("error getting the executable path: %w", err)
  	}
+diff --git a/internal/inside-distrobox/assets/distrobox-init b/internal/inside-distrobox/assets/distrobox-init
+index a0b0890..e49fe50 100755
+--- a/internal/inside-distrobox/assets/distrobox-init
++++ b/internal/inside-distrobox/assets/distrobox-init
+@@ -2359,20 +2359,28 @@ test -z "\${DBUS_SESSION_BUS_ADDRESS:-}" && export DBUS_SESSION_BUS_ADDRESS="uni
+ # Ensure we have these two variables from the host, so that graphical apps
+ # also work in case we use a login session
+ if [ -z "\$XAUTHORITY" ]; then
+-    export XAUTHORITY="\$(host-spawn sh -c "printf "%s" \\\$XAUTHORITY")"
++    if command -v host-spawn >/dev/null 2>&1; then
++        export XAUTHORITY="\$(host-spawn sh -c "printf "%s" \\\$XAUTHORITY")"
++    fi
+     # if the variable is still empty, unset it, because empty it could be harmful
+     [ -z "\$XAUTHORITY" ] && unset XAUTHORITY
+ fi
+ if [ -z "\$XAUTHLOCALHOSTNAME" ]; then
+-    export XAUTHLOCALHOSTNAME="\$(host-spawn sh -c "printf "%s" \\\$XAUTHLOCALHOSTNAME")"
++    if command -v host-spawn >/dev/null 2>&1; then
++        export XAUTHLOCALHOSTNAME="\$(host-spawn sh -c "printf "%s" \\\$XAUTHLOCALHOSTNAME")"
++    fi
+     [ -z "\$XAUTHLOCALHOSTNAME" ] && unset XAUTHLOCALHOSTNAME
+ fi
+ if [ -z "\$WAYLAND_DISPLAY" ]; then
+-    export WAYLAND_DISPLAY="\$(host-spawn sh -c "printf "%s" \\\$WAYLAND_DISPLAY")"
++    if command -v host-spawn >/dev/null 2>&1; then
++        export WAYLAND_DISPLAY="\$(host-spawn sh -c "printf "%s" \\\$WAYLAND_DISPLAY")"
++    fi
+     [ -z "\$WAYLAND_DISPLAY" ] && unset WAYLAND_DISPLAY
+ fi
+ if [ -z "\$DISPLAY" ]; then
+-    export DISPLAY="\$(host-spawn sh -c "printf "%s" \\\$DISPLAY")"
++    if command -v host-spawn >/dev/null 2>&1; then
++        export DISPLAY="\$(host-spawn sh -c "printf "%s" \\\$DISPLAY")"
++    fi
+     [ -z "\$DISPLAY" ] && unset DISPLAY
+ fi
+ 
+@@ -2410,20 +2418,28 @@ if status --is-interactive
+ 	# Ensure we have these two variables from the host, so that graphical apps
+ 	# also work in case we use a login session
+ 	if test -z \$XAUTHORITY
+-		set -gx XAUTHORITY (host-spawn sh -c "printf "%s" \\\$XAUTHORITY")
++		if type -q host-spawn
++			set -gx XAUTHORITY (host-spawn sh -c "printf "%s" \\\$XAUTHORITY")
++		end
+ 		# if the variable is still empty, unset it, because empty it could be harmful
+ 		test -z \$XAUTHORITY ; and set -e XAUTHORITY
+ 	end
+ 	if test -z \$XAUTHLOCALHOSTNAME
+-		set -gx XAUTHLOCALHOSTNAME (host-spawn sh -c "printf "%s" \\\$XAUTHLOCALHOSTNAME")
++		if type -q host-spawn
++			set -gx XAUTHLOCALHOSTNAME (host-spawn sh -c "printf "%s" \\\$XAUTHLOCALHOSTNAME")
++		end
+ 		test -z \$XAUTHLOCALHOSTNAME ; and set -e XAUTHLOCALHOSTNAME
+ 	end
+ 	if test -z \$WAYLAND_DISPLAY
+-		set -gx WAYLAND_DISPLAY (host-spawn sh -c "printf "%s" \\\$WAYLAND_DISPLAY")
++		if type -q host-spawn
++			set -gx WAYLAND_DISPLAY (host-spawn sh -c "printf "%s" \\\$WAYLAND_DISPLAY")
++		end
+ 		test -z \$WAYLAND_DISPLAY ; and set -e WAYLAND_DISPLAY
+ 	end
+ 	if test -z \$DISPLAY
+-		set -gx DISPLAY (host-spawn sh -c "printf "%s" \\\$DISPLAY")
++		if type -q host-spawn
++			set -gx DISPLAY (host-spawn sh -c "printf "%s" \\\$DISPLAY")
++		end
+ 		test -z \$DISPLAY ; and set -e DISPLAY
+ 	end
+ 

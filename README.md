@@ -75,8 +75,9 @@ auto-creating the default container.
   `grade: devel` remains until the VM/interface checks complete.
 - `snap/patches/distrobox-v2-snap.patch` — minimal upstream patch for
   refresh-stable executable paths, offline icon generation, unreadable
-  optional config files, and scrubbing snap paths/env vars from container
-  environments.
+  optional config files, scrubbing snap paths/env vars from container
+  environments, and guarding optional `host-spawn` calls in the generated
+  login profile.
 - `snap/patches/resolve-subid-symlinks.patch` — shadow `commonio` patch
   (same as core-base-desktop) allowing `/etc/subuid` and `/etc/subgid`
   symlinks; applied to the archive shadow source by the
@@ -102,6 +103,19 @@ The patch makes these upstream v2 behaviors snap-safe:
   strict home interface) are treated as absent.
 - Snap-private `/snap/...` PATH entries and snap/LD/containers env vars
   are not forwarded into containers.
+- The generated bash/zsh/fish login profile calls `host-spawn` only when
+  it is actually present. Distrobox v2's profile invokes `host-spawn` four
+  times to import `XAUTHORITY`, `XAUTHLOCALHOSTNAME`, `WAYLAND_DISPLAY`
+  and `DISPLAY` when unset; `host-spawn` is the external
+  `1player/host-spawn` v1.6.0 binary that `distrobox-host-exec`
+  opportunistically downloads during container init. The minimal offline
+  seed has no `curl`/`wget`/network, so the download fails and the
+  unguarded profile printed `host-spawn: command not found` on every login
+  shell. Guarding the calls removes the warning while leaving
+  `distrobox-host-exec` and profile variable import behavior unchanged
+  whenever `host-spawn` is installed; the external helper itself is not
+  bundled because it relies on the host's
+  `org.freedesktop.Flatpak.Development.HostCommand` D-Bus service.
 
 ## Podman stack and confinement configuration
 
@@ -281,11 +295,19 @@ attempt. Existing containers depend only on the user's imported storage,
 so seed refresh/removal never affects them; a refreshed seed is copied
 and imported on the next fresh import without restarting `toolboxd`.
 After ensuring the container exists, it runs the fixed
-`distrobox enter ubuntu` on the server PTY. The daemon emits no OSC 777
-sequences (container tracking belongs to the container shell
-environment, not the daemon). Environment variables that conmon scrubs
-are not relied on: the crun wrapper resolves its snap root/AppArmor
-profile from argv[0] and builds its own library paths.
+`distrobox enter ubuntu` on the server PTY with `cmd.Dir` set to the
+validated desktop user's home (`env.RealHome`, from `SNAP_REAL_HOME` and
+verified by `userfilter.Check` against the extrausers home). Snapd's
+user unit runs `toolboxd` with `WorkingDirectory=/var/snap/distrobox/<rev>`;
+Distrobox passes its inherited cwd to `podman --workdir`, so without this
+the container shell started in `/run/host/var/snap/distrobox/<rev>`.
+Running `distrobox enter` from `/home/<user>` makes Distrobox's
+`GetWorkDir` recognize the path is under the container home and start the
+login shell in `/home/<user>`. The daemon emits no OSC 777 sequences
+(container tracking belongs to the container shell environment, not the
+daemon). Environment variables that conmon scrubs are not relied on: the
+crun wrapper resolves its snap root/AppArmor profile from argv[0] and
+builds its own library paths.
 
 `toolbox-shell` has a separate 2-minute `StartTimeout` for waiting for
 `Started` (default `HandshakeTimeout` remains 5s for Hello), so a slow
@@ -537,10 +559,11 @@ profile injection, and staged library path order (the multiarch
 first in both wrapper environments). Backend tests cover
 offline container auto-create, existing-container skip, missing-image
 refusal without pull, locked concurrent auto-create, failed-create lock
-release, and account-check blocking before any command. Userfilter tests
-cover real extrausers users and rejection of root, system users, GDM
-greeter/wizard names/homes, disabled shells and mismatched
-`SNAP_REAL_HOME`.
+release, account-check blocking before any command, and session working
+directory selection from the validated WorkDir or HOME env (including
+invalid workdir rejection). Userfilter tests cover real extrausers users
+and rejection of root, system users, GDM greeter/wizard names/homes,
+disabled shells and mismatched `SNAP_REAL_HOME`.
 
 ## Not covered (V3 remaining)
 
@@ -579,6 +602,11 @@ greeter/wizard names/homes, disabled shells and mismatched
   touching Podman; a real extrausers desktop user must still import. The
   idle non-desktop socket file itself remains a documented residual
   limitation of snapd's globally enabled user socket units.
+- V4/R4e live check in a booted VM: a fresh/recreated container login
+  shell must start in `/home/<user>` (no `/run/host/var/snap/...` cwd)
+  and print no `host-spawn: command not found` warnings. Containers
+  created before this snap refresh still carry the old container-side
+  profile until recreated or re-initialized.
 - V3 checks that Podman pull/create use the snap-owned policy.json via
   the wrapper HOME override without touching the real hidden home
   config, and that the seed-import helper recovers cleanly from an

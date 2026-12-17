@@ -89,6 +89,9 @@ func TestDistroboxBackendAutoCreatesMissingContainerOffline(t *testing.T) {
 	if !reflect.DeepEqual(cmd.Env, env) {
 		t.Fatalf("command env = %q, want %q", cmd.Env, env)
 	}
+	if cmd.Dir != "/home/alice" {
+		t.Fatalf("command dir = %q, want validated HOME /home/alice", cmd.Dir)
+	}
 	if len(cmd.Args) > 1 && cmd.Args[1] != "enter" {
 		t.Fatalf("backend accepted unexpected argv: %q", cmd.Args)
 	}
@@ -104,6 +107,48 @@ func TestDistroboxBackendAutoCreatesMissingContainerOffline(t *testing.T) {
 		if !reflect.DeepEqual(call.env, env) {
 			t.Fatalf("%q env = %q, want %q", call.argv, call.env, env)
 		}
+	}
+}
+
+func TestDistroboxBackendSessionWorkDirUsesValidatedHome(t *testing.T) {
+	var runner fakeRunner
+	runner.run = func(ctx context.Context, argv []string, commandEnv []string) (server.RunResult, error) {
+		if strings.Join(argv, " ") != "podman container exists ubuntu" {
+			t.Fatalf("unexpected command %q", argv)
+		}
+		return server.RunResult{ExitCode: 0}, nil
+	}
+	b := &server.DistroboxBackend{
+		Binary:       "distrobox-wrapper",
+		PodmanBinary: "podman",
+		Env:          []string{"HOME=/home/other", "DISTROBOX_SNAP_APP=toolboxd"},
+		WorkDir:      "/home/alice",
+		Runner:       &runner,
+	}
+	cmd, err := b.CommandWithEnv("ubuntu", []string{"HOME=/home/client", "TERM=xterm"})
+	if err != nil {
+		t.Fatalf("CommandWithEnv: %v", err)
+	}
+	if cmd.Dir != "/home/alice" {
+		t.Fatalf("command dir = %q, want explicit validated WorkDir /home/alice", cmd.Dir)
+	}
+	if got, want := cmd.Args, []string{"distrobox-wrapper", "enter", "ubuntu"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("command args = %q, want %q", got, want)
+	}
+}
+
+func TestDistroboxBackendRejectsInvalidSessionWorkDir(t *testing.T) {
+	var runner fakeRunner
+	b := &server.DistroboxBackend{
+		PodmanBinary: "podman",
+		WorkDir:      "relative/home",
+		Runner:       &runner,
+	}
+	if _, err := b.Command("ubuntu"); err == nil || !strings.Contains(err.Error(), "invalid session working directory") {
+		t.Fatalf("Command error = %v, want invalid session working directory", err)
+	}
+	if calls := runner.recorded(); len(calls) != 0 {
+		t.Fatalf("runner called despite invalid workdir: %#v", calls)
 	}
 }
 

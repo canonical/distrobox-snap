@@ -123,6 +123,11 @@ func main() {
 				PodmanBinary: *podman,
 				Image:        *image,
 				Env:          baseEnv,
+				// Snapd's user unit starts us with WorkingDirectory=/var/snap/...
+				// Distrobox uses the inherited cwd as podman --workdir; run
+				// "distrobox enter" from the validated desktop user's home so
+				// the container login shell starts in /home/<user>.
+				WorkDir:      env.RealHome,
 				LockPath:     filepath.Join(env.UserCommon, "toolboxd-create.lock"),
 				SeedImporter: &seedimport.Client{SocketPath: seedSocketPath},
 				Logger:       logger,

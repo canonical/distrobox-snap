@@ -201,9 +201,14 @@ without reading the seed when already present), verifies `SHA256SUMS` and the
 OCI layout under `$SNAP/seed`, serializes imports with a per-user flock,
 copies the verified OCI payload to a private temporary directory under
 `$SNAP_USER_COMMON` and closes all seed handles before running the fixed local
-OCI transport pull command. The toolbox protocol messages and client-supplied
-values are unchanged; the client never names an image, seed path or command,
-and a first-run import is covered by the client's `StartTimeout`.
+OCI transport pull command. After ensuring the container, the server runs the fixed
+`distrobox enter ubuntu` with the child working directory set to the
+validated desktop user's home (`/home/<user>`), so the container login shell
+starts there instead of inheriting the snap user unit's
+`WorkingDirectory=/var/snap/distrobox/<rev>`. The toolbox protocol messages
+and client-supplied values are unchanged; the client never names an image,
+seed path or command, and a first-run import is covered by the client's
+`StartTimeout`.
 
 ### Half-close and EOF
 

@@ -110,6 +110,12 @@ type DistroboxBackend struct {
 	// Env is the default environment for helper commands (and for the
 	// session command when CommandWithEnv is called with a nil/empty env).
 	Env []string
+	// WorkDir is the working directory for the session's "distrobox enter"
+	// command, normally the validated desktop user's home directory. An
+	// empty value falls back to HOME from the session environment. Snapd's
+	// user unit runs with WorkingDirectory=/var/snap/<snap>/<rev>; without
+	// this, distrobox passes that inherited cwd to podman --workdir.
+	WorkDir string
 	// LockPath, when non-empty, is an flock(2)-locked file serializing
 	// auto-create across processes as well as sessions.
 	LockPath string
@@ -159,6 +165,10 @@ func (b DistroboxBackend) CommandWithEnv(container string, env []string) (*exec.
 			return nil, fmt.Errorf("desktop user check: %w", err)
 		}
 	}
+	workDir, err := b.sessionWorkDir(env)
+	if err != nil {
+		return nil, err
+	}
 	if err := b.ensureContainer(container, env); err != nil {
 		return nil, err
 	}
@@ -170,7 +180,26 @@ func (b DistroboxBackend) CommandWithEnv(container string, env []string) (*exec.
 	if env != nil {
 		cmd.Env = env
 	}
+	cmd.Dir = workDir
 	return cmd, nil
+}
+
+func (b DistroboxBackend) sessionWorkDir(env []string) (string, error) {
+	dir := b.WorkDir
+	if dir == "" {
+		for _, entry := range env {
+			if key, value, ok := strings.Cut(entry, "="); ok && key == "HOME" && value != "" {
+				dir = value
+			}
+		}
+	}
+	if dir == "" {
+		return "", nil
+	}
+	if !filepath.IsAbs(dir) || strings.ContainsAny(dir, "\x00\r\n") {
+		return "", fmt.Errorf("invalid session working directory %q", dir)
+	}
+	return filepath.Clean(dir), nil
 }
 
 func (b DistroboxBackend) ensureContainer(container string, env []string) error {
