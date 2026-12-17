@@ -184,6 +184,16 @@ for dial/Hello, then a separate `StartTimeout` (default 2 minutes) while
 waiting for `Started`, because the server may auto-create the default
 container before spawning the PTY session.
 
+Before auto-creating the fixed default container, the `toolboxd` distrobox
+backend runs the seed import helper under its existing auto-create lock. The
+helper checks local image existence first (skipping without reading the seed
+when the image already exists), verifies `SHA256SUMS` and the OCI layout under
+`$SNAP/seed`, serializes imports with a per-user flock, and imports offline
+with the fixed local OCI transport pull command. The protocol messages and
+client-supplied values are unchanged; the client never names an image, seed
+path or command, and a first-run import is covered by the client's
+`StartTimeout`.
+
 ### Half-close and EOF
 
 - Client `EOF` means the client will send no more stdin data. The server

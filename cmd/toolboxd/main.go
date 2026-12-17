@@ -12,6 +12,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/canonical/distrobox-snap/internal/seedimport"
 	"github.com/canonical/distrobox-snap/internal/server"
 	"github.com/canonical/distrobox-snap/internal/snapenv"
 	"github.com/canonical/distrobox-snap/internal/userfilter"
@@ -118,7 +119,11 @@ func main() {
 				Image:        *image,
 				Env:          baseEnv,
 				LockPath:     filepath.Join(env.UserCommon, "toolboxd-create.lock"),
-				Logger:       logger,
+				SeedImporter: &seedimport.Importer{
+					SeedDir:  env.SeedDir(),
+					LockPath: env.SeedImportLockPath(),
+				},
+				Logger: logger,
 			}
 			if !distroboxSet {
 				db.Binary = env.DistroboxWrapperPath()

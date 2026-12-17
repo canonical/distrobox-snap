@@ -534,6 +534,16 @@ func TestResolveAppFromSnapAppName(t *testing.T) {
 	}
 }
 
+func TestSeedPaths(t *testing.T) {
+	env := testEnv(t, "toolboxd")
+	if got, want := env.SeedDir(), filepath.Join(env.SnapRoot, "seed"); got != want {
+		t.Fatalf("SeedDir = %q, want %q", got, want)
+	}
+	if got, want := env.SeedImportLockPath(), filepath.Join(env.UserCommon, "seed-import.lock"); got != want {
+		t.Fatalf("SeedImportLockPath = %q, want %q", got, want)
+	}
+}
+
 func TestWrapperPaths(t *testing.T) {
 	env := testEnv(t, "toolboxd")
 	if got, want := env.DistroboxWrapperPath(), filepath.Join(env.SnapRoot, "bin", "distrobox-wrapper"); got != want {

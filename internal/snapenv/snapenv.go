@@ -77,6 +77,16 @@ func (e Env) RunRoot() string {
 	return filepath.Join(e.UserCommon, "runroot")
 }
 
+// SeedDir is the read-only content interface mount for the offline seed.
+func (e Env) SeedDir() string {
+	return filepath.Join(e.SnapRoot, "seed")
+}
+
+// SeedImportLockPath is the per-user flock serializing seed imports.
+func (e Env) SeedImportLockPath() string {
+	return filepath.Join(e.UserCommon, "seed-import.lock")
+}
+
 func (e Env) DistroboxPath() string {
 	return "/snap/bin/" + e.Instance
 }

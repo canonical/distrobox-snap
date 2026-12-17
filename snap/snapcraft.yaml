@@ -10,7 +10,7 @@ description: |
 
   Includes the per-user toolboxd service and static toolbox-shell
   client behind the toolbox interface, plus a read-only content plug
-  at $SNAP/seed for the future ubuntu-toolbox-seed offline image. The
+  at $SNAP/seed for the ubuntu-toolbox-seed offline image. The
   snap stays graded devel until real rootless container creation and
   the toolbox interface are verified in a VM.
 confinement: strict
