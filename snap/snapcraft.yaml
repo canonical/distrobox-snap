@@ -256,6 +256,9 @@ parts:
       - aardvark-dns
       - golang-github-containers-common
       - ca-certificates
+      # Flatpak-style filtering D-Bus proxy for isolated containers
+      # (toolboxd launches $SNAP/usr/bin/xdg-dbus-proxy).
+      - xdg-dbus-proxy
     override-build: |
       set -eu
       craftctl default

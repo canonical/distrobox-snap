@@ -201,6 +201,81 @@ func (e Env) ContainerRuntimePath(container string) (string, error) {
 	return filepath.Join(e.RuntimesDir(), slug), nil
 }
 
+// HostRuntimeDir is the real host user runtime directory derived from the
+// uid (never the snap-private XDG_RUNTIME_DIR environment value).
+func HostRuntimeDir(uid int) string {
+	if uid < 0 {
+		return ""
+	}
+	return filepath.Join("/run/user", strconv.Itoa(uid))
+}
+
+// DBusProxyBinaryPath is the staged Flatpak-style xdg-dbus-proxy binary.
+func (e Env) DBusProxyBinaryPath() string {
+	return filepath.Join(e.SnapRoot, "usr", "bin", "xdg-dbus-proxy")
+}
+
+// DBusProxyDirIn returns the per-container proxy directory under an explicit
+// host runtime base: <base>/snap.<instance>/dbus-proxy/<container>.
+func (e Env) DBusProxyDirIn(runtimeBase, container string) (string, error) {
+	if err := protocol.ValidateContainerName(container); err != nil {
+		return "", err
+	}
+	if !validComponent(e.Instance) {
+		return "", fmt.Errorf("invalid snap instance name %q", e.Instance)
+	}
+	if runtimeBase == "" || !filepath.IsAbs(runtimeBase) || strings.ContainsAny(runtimeBase, "\r\n\x00") {
+		return "", fmt.Errorf("invalid host runtime base %q", runtimeBase)
+	}
+	return filepath.Join(filepath.Clean(runtimeBase), "snap."+e.Instance, "dbus-proxy", container), nil
+}
+
+// DBusProxyDir is the per-container host proxy directory under
+// /run/user/<uid>/snap.<instance>/dbus-proxy/<container>.
+func (e Env) DBusProxyDir(uid int, container string) (string, error) {
+	base := HostRuntimeDir(uid)
+	if base == "" {
+		return "", fmt.Errorf("invalid uid %d", uid)
+	}
+	return e.DBusProxyDirIn(base, container)
+}
+
+// DBusProxySocketPathIn returns the proxy socket path (dir/bus).
+func (e Env) DBusProxySocketPathIn(runtimeBase, container string) (string, error) {
+	dir, err := e.DBusProxyDirIn(runtimeBase, container)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "bus"), nil
+}
+
+// DBusProxySocketPath returns the proxy socket path under the real host
+// runtime directory for uid.
+func (e Env) DBusProxySocketPath(uid int, container string) (string, error) {
+	dir, err := e.DBusProxyDir(uid, container)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "bus"), nil
+}
+
+// DBusContainerProxyDir is the directory bind-mount target inside the
+// container. The directory (not a single socket file) is mounted so a
+// recreated socket stays visible across proxy restarts.
+func DBusContainerProxyDir(uid int) string {
+	return fmt.Sprintf("/run/user/%d/toolbox-dbus", uid)
+}
+
+// DBusContainerBusAddress is the container's DBUS_SESSION_BUS_ADDRESS.
+func DBusContainerBusAddress(uid int) string {
+	return "unix:path=" + DBusContainerProxyDir(uid) + "/bus"
+}
+
+// HostSessionBusAddress is the host session bus address used by the proxy.
+func HostSessionBusAddress(uid int) string {
+	return "unix:path=" + filepath.Join(HostRuntimeDir(uid), "bus")
+}
+
 // BaseLabels returns the labels required for upstream Distrobox list/rm
 // recognition.
 func BaseLabels() map[string]string {

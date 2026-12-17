@@ -52,6 +52,10 @@ auto-creating the default container.
   validated shares), direct `podman create` argv builder, shared creator,
   direct `podman exec` session preparation (strict env allowlist, private
   xauth copy) and `podman start`/setup-log waiting.
+- `internal/dbusproxy` — per-container `xdg-dbus-proxy` manager for
+  isolated containers: exact argv/flags, pipe readiness wait, stderr
+  journal logging, restart on unexpected exit while the container runs,
+  container-removal cleanup and stable per-container runtime directories.
 - `internal/wrapper` — CLI parser/interception for `distrobox create`
   (`--profile isolated|classic`, unsupported-flag rejection with classic
   guidance).
@@ -91,7 +95,9 @@ auto-creating the default container.
   targets `$SNAP/seed` read-only. Only `seed-import` references the
   content plug; `distrobox`/`toolboxd` share the snap-level
   display/audio and container plugs, and `audio-record` stays
-  undeclared/unconnected.
+  undeclared/unconnected. `xdg-dbus-proxy` (Ubuntu 26.04 package 0.1.7)
+  is staged at `$SNAP/usr/bin/xdg-dbus-proxy` for the isolated proxy
+  manager; no seed image change is required.
   `grade: devel` remains until the VM/interface checks complete.
 - `snap/patches/distrobox-v2-snap.patch` — minimal upstream patch for
   refresh-stable executable paths, offline icon generation, unreadable
@@ -146,8 +152,8 @@ The patch makes these upstream v2 behaviors snap-safe:
 
 `snap/snapcraft.yaml` stages `podman`, `conmon`, `crun`, `passt`,
 `catatonit`, `netavark`, `aardvark-dns`,
-`golang-github-containers-common` and `ca-certificates` from the core26
-archive. `uidmap` binaries are explicitly excluded; the wrapper links
+`golang-github-containers-common`, `ca-certificates` and
+`xdg-dbus-proxy` from the core26 archive. `uidmap` binaries are explicitly excluded; the wrapper links
 `/var/lib/snapd/hostfs/usr/bin/newuidmap` and `newgidmap` (file-capped
 host helpers) into `$SNAP_USER_COMMON/bin`. No `fuse-overlayfs`,
 `libfuse3` or setuid FUSE helpers are staged: storage uses the native
@@ -209,7 +215,9 @@ declared socket) and `rootless-container`. The `toolbox-shell` app
 deliberately has no container privileges and no plugs.
 Do not enable Podman's systemd cgroup manager or grant session D-Bus
 `StartTransientUnit`: C1 showed that is a sandbox escape. `toolboxd`
-does not use the session D-Bus. The seed-import service uses only the
+now runs the isolated per-container filtered D-Bus proxy against the
+host session bus (never a host D-Bus connection inside containers and
+never systemd manager calls); the seed-import service uses only the
 same-snap Unix socket under the snap-private user runtime directory.
 The `rootless-container` AppArmor snippet already permits transitions to
 `snap.<instance>.*//container`; `crun-wrapper-<app>` is installed for
@@ -409,7 +417,18 @@ collision-safe path component derived from the container name.
       "usb": false,
       "alsa": false
     },
-    "dbus": {"mode": "proxy", "allow": []},
+    "dbus": {
+      "mode": "proxy",
+      "allow": [
+        "org.freedesktop.Notifications",
+        "org.gtk.Notifications",
+        "org.freedesktop.ScreenSaver",
+        "org.gnome.ScreenSaver",
+        "org.kde.StatusNotifierWatcher",
+        "org.mpris.MediaPlayer2.*"
+      ],
+      "own": []
+    },
     "privileged": false,
     "extra_volumes": []
   }
@@ -448,11 +467,34 @@ Defaults and validation:
   exposes only validated `/dev/hidraw*` nodes; USB/ALSA opt-in expose
   only `/dev/bus/usb` or `/dev/snd` when present. All device entries are
   checked as non-symlink nodes.
-- `dbus`: schema supports `proxy` (default, with an allowlist of D-Bus
-  names for a future `xdg-dbus-proxy` runner) and `none`. ISO-1 does not
-  run a host bus proxy yet: isolated containers receive no host
-  `DBUS_SESSION_BUS_ADDRESS`, never bind the raw host bus, and the
-  generated login profile skips the classic host D-Bus default.
+- `dbus`: `mode` is `proxy` (default) or `none`; `host`/direct/system
+  modes are rejected. `allow` is the proxy `--talk` allowlist, defaulting
+  to `org.freedesktop.Notifications`, `org.gtk.Notifications`,
+  `org.freedesktop.ScreenSaver`, `org.gnome.ScreenSaver`,
+  `org.kde.StatusNotifierWatcher` and `org.mpris.MediaPlayer2.*` (a
+  `talk` JSON key is accepted as an alias). `own` defaults empty and no
+  `--own`/`--see` flags are ever emitted; name ownership is not enabled.
+  Policy names are validated (including `.*` suffix support) and deny
+  systemd1, the bus daemon/UpdateActivationEnvironment, secrets/keyring,
+  Flatpak, portals, dconf, a11y, gnome Shell/SessionManager,
+  com.canonical/io.snapcraft and common system-bus services.
+  In `proxy` mode `toolboxd` runs a per-container `xdg-dbus-proxy` at
+  `/run/user/<uid>/snap.distrobox/dbus-proxy/<container>/bus` (0700
+  directory, real host runtime base derived from `uid`), with exact flags
+  `--fd=3 unix:path=/run/user/<uid>/bus <socket> --filter --talk=...`
+  (optional `--log` only when debug is enabled). A sync pipe carries the
+  readiness byte before container start/exec; closing it stops the proxy.
+  The proxy directory is bind-mounted read-only as a directory at
+  `/run/user/<uid>/toolbox-dbus` (verified socket connect works on a
+  read-only bind, and directory binding keeps a recreated socket visible
+  after restart), and containers receive
+  `DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/toolbox-dbus/bus`.
+  The host `/run/user/<uid>/bus` is never bound or passed through; the
+  generated login profile skips the classic host D-Bus default. The
+  proxy restarts on unexpected exit while the container is running,
+  stops/cleans on container removal and stops proxies on toolboxd exit
+  while preserving per-container directory inodes. In `none` mode no
+  proxy, socket, mount or `DBUS_SESSION_BUS_ADDRESS` is provided.
 - `privileged` is always false; `true` is rejected by validation.
 
 Isolated containers are created directly with snap `podman create`:
@@ -464,8 +506,8 @@ for private devpts and `mount --make-rshared /`; never `--privileged`),
 profile), `/usr/bin/entrypoint` from `distrobox-init` read-only,
 `/dev/null:/run/.distrobox.rootless:ro`,
 `/dev/null:/run/.distrobox.isolated:ro`, the private home and runtime
-directory, validated shares, feature socket binds and validated device
-nodes. They have no `/run/host`, no host `/home/<user>` unless opt-in,
+directory, the filtered D-Bus proxy directory (proxy mode), validated
+shares, feature socket binds and validated device nodes. They have no `/run/host`, no host `/home/<user>` unless opt-in,
 no host `/run/user/<uid>` tree bind, no host `/tmp`, `/dev` or `/sys`
 tree bind, no `label=disable`/`apparmor=unconfined`/`unmask=all`, and no
 `distrobox-host-exec`/`distrobox-export` mounts. Labels keep
@@ -481,10 +523,13 @@ strict container environment allowlist: `TERM`/`COLORTERM`/`LANG`/`LC_*`,
 session desktop variables, and feature variables rewritten to the
 container paths (`XDG_RUNTIME_DIR=/run/user/<uid>`, Wayland socket path,
 private `XAUTHORITY`, `PULSE_SERVER`, `PIPEWIRE_RUNTIME_DIR`, `DISPLAY`
-only when the bound X11 display matches). `SSH_AUTH_SOCK`,
-`DBUS_SESSION_BUS_ADDRESS`, systemd manager variables, arbitrary host
-environment and host secrets are never passed; the podman process itself
-runs with a minimal sanitized environment. The direct exec preserves the
+only when the bound X11 display matches, and in proxy mode
+`DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/toolbox-dbus/bus`).
+Host `DBUS_SESSION_BUS_ADDRESS`, `SSH_AUTH_SOCK`, systemd manager
+variables, arbitrary host environment and host secrets are never
+passed; the podman process itself runs with a minimal sanitized
+environment and the proxy process runs with only `PATH`, `LANG` and the
+staged library path. The direct exec preserves the
 exact container exit status (unlike upstream Distrobox v2's classic
 flattening to exit 1), and the existing PTY/toolbox-shell protocol is
 unchanged. Classic containers keep the existing
@@ -517,7 +562,12 @@ Open live-verification items for this profile: rootless `--device` for
 devpts/rshared mounts under strict snap confinement; nested private
 runtime-dir socket binds; X11 opt-in with private xauth and MIT-SHM
 fallback; and GUI/audio session verification of an auto-created
-isolated container.
+isolated container. For the filtered D-Bus proxy (V5): `toolboxd` can
+execute staged `$SNAP/usr/bin/xdg-dbus-proxy` under its strict profile,
+the proxy starts with the toolboxd slot host-bus policy, notifications
+and screen saver work through the proxy, forbidden names are denied, no
+host bus path is exposed in the container child, and the container can
+connect only to `/run/user/<uid>/toolbox-dbus/bus`.
 
 ## Build and tests
 
@@ -793,7 +843,10 @@ home/runtime/snapshot behavior, direct exec strict environment allowlist
 and feature rewrites, setup-log waiting and error surfacing, exact exit
 status, backend routing by labels/legacy classic fallback and isolated
 auto-create under seed-import lock, CLI profile parsing/classic labels,
-and a snap patch reconstruction/apply/static guard test.
+a snap patch reconstruction/apply/static guard test, D-Bus profile
+defaults/forbidden-name validation, proxy argv/readiness/restart/cleanup
+lifecycle, real `xdg-dbus-proxy` readiness/connect when available, and
+isolated create/exec proxy mount/env with no host bus pass-through.
 
 ## Not covered (V3 remaining)
 

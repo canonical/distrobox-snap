@@ -847,3 +847,58 @@ func TestBuildIsolatedPodmanEnvRemovesSecrets(t *testing.T) {
 		t.Errorf("safe base variables lost: %+v", m)
 	}
 }
+
+func TestDBusProxyPathsAndBinary(t *testing.T) {
+	env := testEnv(t, "toolboxd")
+	if got, want := env.DBusProxyBinaryPath(), filepath.Join(env.SnapRoot, "usr", "bin", "xdg-dbus-proxy"); got != want {
+		t.Fatalf("DBusProxyBinaryPath = %q, want %q", got, want)
+	}
+	if got, want := HostRuntimeDir(1000), "/run/user/1000"; got != want {
+		t.Fatalf("HostRuntimeDir = %q, want %q", got, want)
+	}
+	if got := HostRuntimeDir(-1); got != "" {
+		t.Fatalf("HostRuntimeDir(-1) = %q", got)
+	}
+	if got, want := HostSessionBusAddress(1000), "unix:path=/run/user/1000/bus"; got != want {
+		t.Fatalf("HostSessionBusAddress = %q, want %q", got, want)
+	}
+	if got, want := DBusContainerProxyDir(1000), "/run/user/1000/toolbox-dbus"; got != want {
+		t.Fatalf("DBusContainerProxyDir = %q, want %q", got, want)
+	}
+	if got, want := DBusContainerBusAddress(1000), "unix:path=/run/user/1000/toolbox-dbus/bus"; got != want {
+		t.Fatalf("DBusContainerBusAddress = %q, want %q", got, want)
+	}
+	dir, err := env.DBusProxyDir(1000, "ubuntu")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "/run/user/1000/snap.distrobox/dbus-proxy/ubuntu"; dir != want {
+		t.Fatalf("DBusProxyDir = %q, want %q", dir, want)
+	}
+	sock, err := env.DBusProxySocketPath(1000, "ubuntu")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := dir + "/bus"; sock != want {
+		t.Fatalf("DBusProxySocketPath = %q, want %q", sock, want)
+	}
+	if dirIn, err := env.DBusProxyDirIn("/tmp/rt", "ubuntu"); err != nil || dirIn != "/tmp/rt/snap.distrobox/dbus-proxy/ubuntu" {
+		t.Fatalf("DBusProxyDirIn = %q, %v", dirIn, err)
+	}
+	for _, bad := range []string{"bad;name", "a/b", "..", ""} {
+		if _, err := env.DBusProxyDir(1000, bad); err == nil {
+			t.Errorf("DBusProxyDir accepted container %q", bad)
+		}
+	}
+	if _, err := env.DBusProxyDir(-1, "ubuntu"); err == nil {
+		t.Error("DBusProxyDir accepted negative uid")
+	}
+	if _, err := env.DBusProxyDirIn("relative", "ubuntu"); err == nil {
+		t.Error("DBusProxyDirIn accepted relative base")
+	}
+	badInstance := env
+	badInstance.Instance = "bad name"
+	if _, err := badInstance.DBusProxyDirIn("/tmp/rt", "ubuntu"); err == nil {
+		t.Error("DBusProxyDirIn accepted invalid instance")
+	}
+}

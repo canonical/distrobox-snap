@@ -11,7 +11,10 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
+	"github.com/canonical/distrobox-snap/internal/dbusproxy"
+	"github.com/canonical/distrobox-snap/internal/isolated"
 	"github.com/canonical/distrobox-snap/internal/seedimport"
 	"github.com/canonical/distrobox-snap/internal/server"
 	"github.com/canonical/distrobox-snap/internal/snapenv"
@@ -94,8 +97,9 @@ func main() {
 
 	logger := log.New(os.Stderr, "toolboxd: ", log.LstdFlags)
 	var (
-		backend server.Backend
-		baseEnv []string
+		backend  server.Backend
+		baseEnv  []string
+		proxyMgr *dbusproxy.Manager
 	)
 	switch *backendName {
 	case "distrobox":
@@ -118,14 +122,57 @@ func main() {
 				fmt.Fprintln(os.Stderr, "toolboxd: seed-import socket path unavailable (XDG_RUNTIME_DIR unset)")
 				os.Exit(1)
 			}
+			podmanPath := *podman
+			if !podmanSet || podmanPath == "" {
+				podmanPath = env.PodmanWrapperPath()
+			}
+			podmanStateEnv := snapenv.BuildIsolatedPodmanEnv(os.Environ(), env)
+			containerState := func(container string) (bool, bool, error) {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				runner := isolated.ExecRunner{}
+				res, err := runner.Run(ctx, []string{podmanPath, "container", "exists", container}, podmanStateEnv)
+				if err != nil {
+					return false, false, err
+				}
+				switch res.ExitCode {
+				case 1:
+					return false, false, nil
+				case 0:
+				default:
+					return false, false, fmt.Errorf("podman container exists exit %d", res.ExitCode)
+				}
+				res, err = runner.Run(ctx, []string{
+					podmanPath, "inspect", "--type", "container", "--format", "{{.State.Status}}", container,
+				}, podmanStateEnv)
+				if err != nil {
+					return false, false, err
+				}
+				if res.ExitCode != 0 {
+					return false, false, nil
+				}
+				status := strings.ToLower(strings.TrimSpace(res.Stdout))
+				return true, status == "running", nil
+			}
+			proxyMgr, err = dbusproxy.NewManager(dbusproxy.Config{
+				Env:            env,
+				UID:            os.Getuid(),
+				Logger:         logger,
+				ContainerState: containerState,
+			})
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "toolboxd: dbus proxy manager: %v\n", err)
+				os.Exit(1)
+			}
 			snapEnv := env
 			db := &server.DistroboxBackend{
 				Binary:            *distrobox,
-				PodmanBinary:      *podman,
+				PodmanBinary:      podmanPath,
 				Image:             *image,
 				Env:               baseEnv,
 				SnapEnv:           &snapEnv,
 				ProfileConfigPath: env.ProfileConfigPath(),
+				ProxyManager:      proxyMgr,
 				// Snapd's user unit starts us with WorkingDirectory=/var/snap/...
 				// Distrobox uses the inherited cwd as podman --workdir; run
 				// "distrobox enter" from the validated desktop user's home so
@@ -137,9 +184,6 @@ func main() {
 			}
 			if !distroboxSet {
 				db.Binary = env.DistroboxWrapperPath()
-			}
-			if !podmanSet || db.PodmanBinary == "" {
-				db.PodmanBinary = env.PodmanWrapperPath()
 			}
 			if filterUsers {
 				db.Check = checkUser
@@ -191,12 +235,18 @@ func main() {
 		os.Exit(2)
 	}
 
+	if proxyMgr != nil {
+		defer func() { _ = proxyMgr.Close() }()
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
 	logger.Printf("listening on %s (container %s)", *socketPath, *container)
 	if err := srv.Serve(ctx); err != nil {
 		logger.Printf("serve: %v", err)
 		stop()
+		if proxyMgr != nil {
+			_ = proxyMgr.Close()
+		}
 		os.Exit(1)
 	}
 }

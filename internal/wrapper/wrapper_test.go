@@ -213,6 +213,7 @@ func TestRunIsolatedCreateUsesSharedCreator(t *testing.T) {
 	p.Isolated.Display.Wayland = false
 	p.Isolated.Audio.PipeWire = false
 	p.Isolated.Audio.Pulse = false
+	p.Isolated.DBus.Mode = profile.DBusModeNone
 	writeProfileConfig(t, env, p)
 	runner := &fakeRunner{handle: func(argv []string) isolated.RunResult {
 		switch {
@@ -284,6 +285,7 @@ func TestRunIsolatedCreatePullsMissingImageAndRejectsExistingContainer(t *testin
 	p.Isolated.Display.Wayland = false
 	p.Isolated.Audio.PipeWire = false
 	p.Isolated.Audio.Pulse = false
+	p.Isolated.DBus.Mode = profile.DBusModeNone
 	writeProfileConfig(t, env, p)
 
 	var imageExists = 1

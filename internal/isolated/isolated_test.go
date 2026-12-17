@@ -333,6 +333,7 @@ func TestBuildCreateArgsGolden(t *testing.T) {
 		HostHome:       "/home/alice",
 		IsolatedHome:   "/home/alice/snap/distrobox/common/homes/ubuntu-deadbeef",
 		RuntimeHostDir: "/home/alice/snap/distrobox/common/runtime/ubuntu-deadbeef",
+		DBusProxyDir:   "/run/user/1000/snap.distrobox/dbus-proxy/ubuntu",
 		DistroboxInit:  "/home/alice/snap/distrobox/common/distrobox-scripts/distrobox-init",
 		Features: Features{
 			Mounts: []Mount{
@@ -370,12 +371,14 @@ func TestBuildCreateArgsGolden(t *testing.T) {
 		"--env", "USER=alice",
 		"--env", "container=podman",
 		"--env", "CONTAINER_ID=ubuntu",
+		"--env", "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/toolbox-dbus/bus",
 		"--env", "TERMINFO_DIRS=/usr/share/terminfo",
 		"--volume", "/dev/null:/run/.distrobox.rootless:ro",
 		"--volume", "/dev/null:/run/.distrobox.isolated:ro",
 		"--volume", "/home/alice/snap/distrobox/common/distrobox-scripts/distrobox-init:/usr/bin/entrypoint:ro",
 		"--volume", "/home/alice/snap/distrobox/common/homes/ubuntu-deadbeef:/home/alice:rprivate",
 		"--volume", "/home/alice/snap/distrobox/common/runtime/ubuntu-deadbeef:/run/user/1000:rprivate",
+		"--volume", "/run/user/1000/snap.distrobox/dbus-proxy/ubuntu:/run/user/1000/toolbox-dbus:ro,rprivate",
 		"--volume", "/run/user/1000/pipewire-0:/run/user/1000/pipewire-0:rprivate",
 		"--volume", "/run/user/1000/pulse/native:/run/user/1000/pulse/native:rprivate",
 		"--volume", "/run/user/1000/snap.session/wayland-0:/run/user/1000/wayland-0:rprivate",
@@ -403,6 +406,7 @@ func TestBuildCreateArgsGolden(t *testing.T) {
 		"--network host", "--net=host", "label=disable", "apparmor=unconfined",
 		"unmask=all", "/run/host", "distrobox-host-exec", "distrobox-export",
 		"/:rslave", "/tmp:/tmp", "/dev:/dev", "/sys:/sys", "/run/user/1000:/run/user/1000",
+		"unix:path=/run/user/1000/bus",
 	} {
 		if strings.Contains(joined, forbidden) {
 			t.Errorf("create args contain forbidden %q: %v", forbidden, got)
@@ -434,6 +438,7 @@ func TestBuildCreateArgsOptInModes(t *testing.T) {
 		HostHome:       "/home/alice",
 		IsolatedHome:   "/home/alice/snap/distrobox/common/homes/unused",
 		RuntimeHostDir: "/home/alice/snap/distrobox/common/runtime/box",
+		DBusProxyDir:   "/run/user/1000/snap.distrobox/dbus-proxy/box",
 	}
 	got, err := BuildCreateArgs(spec)
 	if err != nil {
@@ -479,6 +484,7 @@ func TestCreatorCreateWithProfileWritesHomeRuntimeAndSnapshot(t *testing.T) {
 	p.Audio.PipeWire = false
 	p.Audio.Pulse = false
 	p.Display.Wayland = false
+	p.DBus.Mode = profile.DBusModeNone
 	p.Devices.GPU = true
 	runner := &recordingRunner{}
 	c := &Creator{
@@ -547,6 +553,7 @@ func TestCreatorCreateFailureDoesNotWriteSnapshot(t *testing.T) {
 	p.Audio.PipeWire = false
 	p.Audio.Pulse = false
 	p.Display.Wayland = false
+	p.DBus.Mode = profile.DBusModeNone
 	p.Devices.GPU = false
 	runner := &recordingRunner{result: RunResult{ExitCode: 1, Stderr: "boom"}}
 	c := &Creator{
@@ -628,6 +635,7 @@ func TestPrepareExecStrictEnvAndRewrites(t *testing.T) {
 		"--env=PULSE_SERVER=unix:/run/user/1000/pulse/native",
 		"--env=PIPEWIRE_RUNTIME_DIR=/run/user/1000",
 		"--env=XDG_RUNTIME_DIR=/run/user/1000",
+		"--env=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/toolbox-dbus/bus",
 		"--env=XDG_SESSION_TYPE=wayland", "--env=XDG_CURRENT_DESKTOP=ubuntu:GNOME",
 		"--env=XDG_SESSION_DESKTOP=ubuntu",
 		"--env=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -638,7 +646,7 @@ func TestPrepareExecStrictEnvAndRewrites(t *testing.T) {
 		}
 	}
 	for _, bad := range []string{
-		"SSH_AUTH_SOCK", "DBUS_SESSION_BUS_ADDRESS", "SYSTEMD_EXEC_PID",
+		"SSH_AUTH_SOCK", "unix:path=/run/user/1000/bus", "SYSTEMD_EXEC_PID",
 		"XDG_ACTIVATION_TOKEN", "ARBITRARY_SECRET", "LC_BAD", "snap.distrobox",
 		"/evil/snap/bin", "/run/user/1000/snap.session", "LD_PRELOAD",
 	} {
@@ -647,7 +655,7 @@ func TestPrepareExecStrictEnvAndRewrites(t *testing.T) {
 		}
 	}
 	for _, e := range spec.ContainerEnv {
-		if strings.HasPrefix(e, "SSH_AUTH_SOCK=") || strings.HasPrefix(e, "DBUS_SESSION_BUS_ADDRESS=") ||
+		if strings.HasPrefix(e, "SSH_AUTH_SOCK=") || strings.HasPrefix(e, "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus") ||
 			strings.HasPrefix(e, "ARBITRARY_SECRET=") || strings.HasPrefix(e, "XDG_ACTIVATION_TOKEN=") {
 			t.Errorf("container env leaked %q", e)
 		}
@@ -836,5 +844,139 @@ func TestExecPreservesExactExitStatus(t *testing.T) {
 	var exitErr *exec.ExitError
 	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 42 {
 		t.Fatalf("exec err=%v output=%q, want exit 42", err, out)
+	}
+}
+
+func TestBuildCreateArgsDBusNoneOmitsProxyMountAndEnv(t *testing.T) {
+	env := snapenv.Env{
+		SnapRoot:   "/snap/distrobox/x1",
+		UserCommon: "/home/alice/snap/distrobox/common",
+		RealHome:   "/home/alice",
+		App:        "toolboxd",
+	}
+	p := profile.DefaultIsolated()
+	p.DBus.Mode = profile.DBusModeNone
+	p.Devices.GPU = false
+	spec := CreateSpec{
+		Env: env, Container: "box", Image: "img:1",
+		User:           User{Name: "alice", UID: 1000, GID: 1000, Home: "/home/alice", ShellName: "bash"},
+		Profile:        p,
+		HostHome:       "/home/alice",
+		IsolatedHome:   "/home/alice/snap/distrobox/common/homes/unused",
+		RuntimeHostDir: "/home/alice/snap/distrobox/common/runtime/box",
+	}
+	got, err := BuildCreateArgs(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(got, " ")
+	for _, forbidden := range []string{"toolbox-dbus", "DBUS_SESSION_BUS_ADDRESS", "dbus-proxy"} {
+		if strings.Contains(joined, forbidden) {
+			t.Errorf("dbus.mode=none args contain %q: %v", forbidden, got)
+		}
+	}
+}
+
+func TestCreatorCreatesDBusProxyDirAndMount(t *testing.T) {
+	root := shortTempDir(t)
+	env := testCreateEnv(t, root)
+	fakeRoot := filepath.Join(root, "host")
+	runtimeBase := filepath.Join(root, "runuser")
+	p := profile.DefaultIsolated()
+	p.Audio.PipeWire = false
+	p.Audio.Pulse = false
+	p.Display.Wayland = false
+	p.Devices.GPU = false
+	runner := &recordingRunner{}
+	c := &Creator{
+		Env:         env,
+		Podman:      "/snap/distrobox/x1/bin/podman",
+		BaseEnv:     []string{"DISTROBOX_SNAP_APP=toolboxd"},
+		Runner:      runner,
+		UID:         1000,
+		GID:         1000,
+		HostRoot:    fakeRoot,
+		RuntimeBase: runtimeBase,
+	}
+	if err := c.CreateWithProfile(context.Background(), CreateOptions{Container: "ubuntu", Image: "img:1"}, p); err != nil {
+		t.Fatal(err)
+	}
+	proxyDir := filepath.Join(runtimeBase, "snap.distrobox", "dbus-proxy", "ubuntu")
+	info, err := os.Stat(proxyDir)
+	if err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
+		t.Fatalf("proxy dir = %v, %v, want 0700 dir", info, err)
+	}
+	rtHost, _ := env.ContainerRuntimePath("ubuntu")
+	placeholder := filepath.Join(rtHost, "toolbox-dbus")
+	if info, err := os.Stat(placeholder); err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
+		t.Fatalf("runtime dbus placeholder = %v, %v, want 0700 dir", info, err)
+	}
+	if len(runner.calls) != 1 {
+		t.Fatalf("runner calls = %d", len(runner.calls))
+	}
+	joined := strings.Join(runner.calls[0].argv, " ")
+	for _, want := range []string{
+		"--env DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/toolbox-dbus/bus",
+		"--volume " + proxyDir + ":/run/user/1000/toolbox-dbus:ro,rprivate",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("create argv missing %q: %v", want, runner.calls[0].argv)
+		}
+	}
+	snapPath, _ := env.ContainerProfilePath("ubuntu")
+	snap, err := profile.LoadSnapshot(snapPath, "ubuntu", env.RealHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.Isolated == nil || snap.Isolated.DBus.Mode != profile.DBusModeProxy || len(snap.Isolated.DBus.Allow) == 0 {
+		t.Fatalf("snapshot dbus profile = %+v", snap.Isolated.DBus)
+	}
+}
+
+func TestPrepareExecDBusModeProxyAndNone(t *testing.T) {
+	root := shortTempDir(t)
+	env := testCreateEnv(t, root)
+	snap := testExecSnapshot(t, env, root)
+	hostDBus := "unix:path=/run/user/1000/bus"
+	session := []string{"TERM=xterm", "DBUS_SESSION_BUS_ADDRESS=" + hostDBus, "SSH_AUTH_SOCK=/secret"}
+	spec, err := PrepareExec(ExecOptions{
+		Env: env, Container: "ubuntu", Snapshot: snap, SessionEnv: session,
+		WorkDirHost: env.RealHome, Podman: "/bin/podman",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(spec.Argv, " ")
+	if !strings.Contains(joined, "--env=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/toolbox-dbus/bus") {
+		t.Fatalf("proxy exec env missing container bus address: %s", joined)
+	}
+	if strings.Contains(joined, "DBUS_SESSION_BUS_ADDRESS="+hostDBus) {
+		t.Fatalf("proxy exec env leaked host bus address: %s", joined)
+	}
+	if !strings.Contains(joined, "--env=XDG_RUNTIME_DIR=/run/user/1000") {
+		t.Fatalf("proxy exec env missing container runtime dir: %s", joined)
+	}
+	if strings.Contains(joined, "SSH_AUTH_SOCK") {
+		t.Fatalf("exec env leaked SSH_AUTH_SOCK: %s", joined)
+	}
+
+	// mode none: no D-Bus env at all, host DBUS_SESSION_BUS_ADDRESS never passed.
+	snapNone := snap
+	pNone := *snap.Isolated
+	pNone.DBus.Mode = profile.DBusModeNone
+	snapNone.Isolated = &pNone
+	specNone, err := PrepareExec(ExecOptions{
+		Env: env, Container: "ubuntu", Snapshot: snapNone, SessionEnv: session,
+		WorkDirHost: env.RealHome, Podman: "/bin/podman",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	joinedNone := strings.Join(specNone.Argv, " ")
+	if strings.Contains(joinedNone, "DBUS_SESSION_BUS_ADDRESS") {
+		t.Fatalf("mode none passed DBUS_SESSION_BUS_ADDRESS: %s", joinedNone)
+	}
+	if !strings.Contains(joinedNone, "--env=XDG_RUNTIME_DIR=/run/user/1000") {
+		t.Fatalf("mode none missing XDG_RUNTIME_DIR: %s", joinedNone)
 	}
 }

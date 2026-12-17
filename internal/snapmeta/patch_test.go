@@ -174,6 +174,17 @@ func TestDistroboxSnapPatchAppliesAndGuardsIsolatedProfile(t *testing.T) {
 			t.Errorf("distrobox patch missing preserved logic %q", want)
 		}
 	}
+	if idx := strings.Index(initScript, "DBUS_SESSION_BUS_ADDRESS:-"); idx < 0 {
+		t.Errorf("patched distrobox-init lost DBUS_SESSION_BUS_ADDRESS profile line")
+	} else {
+		windowStart := idx - 300
+		if windowStart < 0 {
+			windowStart = 0
+		}
+		if !strings.Contains(initScript[windowStart:idx], "/run/.distrobox.isolated") {
+			t.Errorf("patched distrobox-init DBUS default is not guarded for isolated mode")
+		}
+	}
 	exportScript := read("internal/inside-distrobox/assets/distrobox-export")
 	for _, want := range []string{
 		`[ -e /run/.distrobox.isolated ] && isolated=1`,

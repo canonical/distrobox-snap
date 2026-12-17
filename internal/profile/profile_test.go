@@ -31,8 +31,22 @@ func TestDefaultIsHardenedIsolated(t *testing.T) {
 	if !ip.Devices.GPU || ip.Devices.Controllers || ip.Devices.Hidraw || ip.Devices.Input || ip.Devices.USB || ip.Devices.ALSA {
 		t.Errorf("devices = %+v", ip.Devices)
 	}
-	if ip.DBus.Mode != DBusModeProxy || len(ip.DBus.Allow) != 0 {
-		t.Errorf("dbus = %+v", ip.DBus)
+	if ip.DBus.Mode != DBusModeProxy {
+		t.Errorf("dbus mode = %q, want proxy", ip.DBus.Mode)
+	}
+	wantTalk := []string{
+		"org.freedesktop.Notifications",
+		"org.gtk.Notifications",
+		"org.freedesktop.ScreenSaver",
+		"org.gnome.ScreenSaver",
+		"org.kde.StatusNotifierWatcher",
+		"org.mpris.MediaPlayer2.*",
+	}
+	if strings.Join(ip.DBus.Allow, ",") != strings.Join(wantTalk, ",") {
+		t.Errorf("dbus talk defaults = %v, want %v", ip.DBus.Allow, wantTalk)
+	}
+	if len(ip.DBus.Own) != 0 {
+		t.Errorf("dbus own defaults = %v, want empty", ip.DBus.Own)
 	}
 	if ip.Privileged {
 		t.Error("isolated profile must not default to privileged")
@@ -222,17 +236,113 @@ func TestValidateDBusAllowlist(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := Default()
-	p.Isolated.DBus.Allow = []string{"org.freedesktop.portal.Desktop", "org.gnome.SessionManager"}
+	p.Isolated.DBus.Allow = []string{"org.freedesktop.Notifications", "org.mpris.MediaPlayer2.*"}
 	if err := p.Validate(home); err != nil {
 		t.Fatalf("valid allowlist rejected: %v", err)
 	}
-	for _, bad := range []string{"", "nodot", ".leading", "bad name", "org..double", "-bad.start", strings.Repeat("a.", 200)} {
+	p.Isolated.DBus.Own = []string{"org.example.OwnService"}
+	if err := p.Validate(home); err != nil {
+		t.Fatalf("valid own name rejected: %v", err)
+	}
+	for _, mode := range []string{"host", "direct", "system", ""} {
+		q := Default()
+		q.Isolated.DBus.Mode = mode
+		if err := q.Validate(home); err == nil {
+			t.Errorf("Validate accepted dbus mode %q", mode)
+		}
+	}
+	for _, bad := range []string{"", "nodot", ".leading", "bad name", "org..double", "-bad.start", "org.*.bad", strings.Repeat("a.", 200)} {
 		q := Default()
 		q.Isolated.DBus.Allow = []string{bad}
 		if err := q.Validate(home); err == nil {
 			t.Errorf("Validate accepted dbus name %q", bad)
 		}
 	}
+	forbidden := []string{
+		"org.freedesktop.systemd1",
+		"org.freedesktop.systemd1.Manager",
+		"org.freedesktop.DBus",
+		"org.freedesktop.DBus.UpdateActivationEnvironment",
+		"org.freedesktop.secrets",
+		"org.freedesktop.Secret.Service",
+		"org.gnome.keyring",
+		"org.freedesktop.Flatpak",
+		"org.freedesktop.Flatpak.*",
+		"org.freedesktop.portal.Desktop",
+		"org.freedesktop.portal.*",
+		"org.freedesktop.*",
+		"ca.desrt.dconf",
+		"org.a11y.Bus",
+		"org.a11y.*",
+		"org.gnome.Shell",
+		"org.gnome.Shell.Extensions",
+		"org.gnome.SessionManager",
+		"com.canonical.Unity",
+		"io.snapcraft.Launcher",
+		"org.freedesktop.PolicyKit1",
+		"org.freedesktop.login1",
+	}
+	for _, name := range forbidden {
+		q := Default()
+		q.Isolated.DBus.Allow = []string{name}
+		if err := q.Validate(home); err == nil {
+			t.Errorf("Validate accepted forbidden talk name %q", name)
+		}
+		o := Default()
+		o.Isolated.DBus.Own = []string{name}
+		if err := o.Validate(home); err == nil {
+			t.Errorf("Validate accepted forbidden own name %q", name)
+		}
+	}
+}
+
+func TestDBusProfileTalkAliasAndSerialization(t *testing.T) {
+	dir := t.TempDir()
+	home := filepath.Join(dir, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "profile.json")
+	content := `{"version":1,"default_profile":"isolated","isolated":{"dbus":{"mode":"proxy","talk":["org.freedesktop.Notifications"],"own":[]}}}`
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p, err := Load(path, home)
+	if err != nil {
+		t.Fatalf("Load talk alias: %v", err)
+	}
+	if len(p.Isolated.DBus.Allow) != 1 || p.Isolated.DBus.Allow[0] != "org.freedesktop.Notifications" {
+		t.Fatalf("talk alias = %v", p.Isolated.DBus.Allow)
+	}
+	if strings.Contains(string(mustReadFile(t, path)), `"own"`) == false {
+		t.Fatal("test fixture lost own key")
+	}
+	bad := filepath.Join(dir, "bad.json")
+	if err := os.WriteFile(bad, []byte(`{"version":1,"isolated":{"dbus":{"mode":"proxy","talk":[],"allow":[]}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(bad, home); err == nil {
+		t.Fatal("Load accepted both talk and allow")
+	}
+	out := filepath.Join(dir, "saved.json")
+	if err := Save(out, Default()); err != nil {
+		t.Fatal(err)
+	}
+	saved := string(mustReadFile(t, out))
+	for _, want := range []string{`"allow": [`, `"org.freedesktop.Notifications"`, `"org.mpris.MediaPlayer2.*"`, `"own": []`} {
+		if !strings.Contains(saved, want) {
+			t.Errorf("saved default profile missing %q:\n%s", want, saved)
+		}
+	}
+}
+
+func mustReadFile(t *testing.T, path string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
 }
 
 func TestSnapshotSaveLoadAndValidate(t *testing.T) {

@@ -43,6 +43,81 @@ var (
 	dbusNameRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_-]*(\.[A-Za-z_][A-Za-z0-9_-]*)+$`)
 )
 
+// defaultDBusTalkAllowlist is the default filtered-proxy talk policy for
+// isolated containers (Flatpak-style --talk rules; no --own).
+var defaultDBusTalkAllowlist = []string{
+	"org.freedesktop.Notifications",
+	"org.gtk.Notifications",
+	"org.freedesktop.ScreenSaver",
+	"org.gnome.ScreenSaver",
+	"org.kde.StatusNotifierWatcher",
+	"org.mpris.MediaPlayer2.*",
+}
+
+// forbiddenDBusNames are denied even if present in a user profile. These
+// names cover risky session-bus services and system-bus services; raw host
+// bus access is never allowed in isolated mode.
+var forbiddenDBusNames = []string{
+	"org.freedesktop.DBus",
+	"org.freedesktop.systemd1",
+	"org.freedesktop.secrets",
+	"org.freedesktop.Secret.Service",
+	"org.gnome.keyring",
+	"org.freedesktop.Flatpak",
+	"org.freedesktop.portal",
+	"ca.desrt.dconf",
+	"org.a11y",
+	"org.freedesktop.a11y",
+	"org.gnome.Shell",
+	"org.gnome.SessionManager",
+	"com.canonical",
+	"io.snapcraft",
+	// Common system-bus services must never be reachable from the filtered
+	// session-bus proxy.
+	"org.freedesktop.PolicyKit1",
+	"org.freedesktop.login1",
+	"org.freedesktop.UDisks2",
+	"org.freedesktop.NetworkManager",
+	"org.freedesktop.ModemManager1",
+}
+
+// DefaultDBusTalkAllowlist returns a copy of the default --talk allowlist.
+func DefaultDBusTalkAllowlist() []string {
+	return append([]string(nil), defaultDBusTalkAllowlist...)
+}
+
+// ValidateDBusPolicyName validates one --talk/--own policy name and rejects
+// forbidden host session/system bus services.
+func ValidateDBusPolicyName(name string) error {
+	return validateDBusPolicyName(name)
+}
+
+func validateDBusPolicyName(name string) error {
+	if len(name) == 0 || len(name) > maxDBusNameLen {
+		return fmt.Errorf("invalid dbus name %q", name)
+	}
+	base := name
+	wildcard := strings.HasSuffix(base, ".*")
+	if wildcard {
+		base = strings.TrimSuffix(base, ".*")
+	}
+	if strings.Contains(name, "*") && !wildcard {
+		return fmt.Errorf("invalid dbus wildcard name %q", name)
+	}
+	if !dbusNameRe.MatchString(base) {
+		return fmt.Errorf("invalid dbus name %q", name)
+	}
+	if strings.Contains(name, "UpdateActivationEnvironment") {
+		return fmt.Errorf("forbidden dbus name %q", name)
+	}
+	for _, forbidden := range forbiddenDBusNames {
+		if base == forbidden || strings.HasPrefix(base, forbidden+".") || strings.HasPrefix(forbidden, base+".") {
+			return fmt.Errorf("forbidden dbus name %q (denied by policy)", name)
+		}
+	}
+	return nil
+}
+
 // Profile is the user toolbox profile configuration stored under
 // $SNAP_USER_COMMON/config/toolbox-profile.json.
 type Profile struct {
@@ -106,11 +181,57 @@ type DevicesProfile struct {
 	ALSA        bool `json:"alsa"`
 }
 
-// DBusProfile prepares the D-Bus proxy policy schema. ISO-1 does not start a
-// host bus or xdg-dbus-proxy yet, and never passes a host bus address.
+// DBusProfile is the filtered D-Bus proxy policy for isolated containers.
+// Allow is the --talk allowlist passed to xdg-dbus-proxy; Own is reserved
+// for future name ownership policy and must remain empty (no --own is
+// emitted). The proxy always connects only to the host session bus; system
+// bus or direct host-bus modes are not supported.
 type DBusProfile struct {
 	Mode  string   `json:"mode"`
-	Allow []string `json:"allow,omitempty"`
+	Allow []string `json:"allow"`
+	Own   []string `json:"own"`
+}
+
+// UnmarshalJSON accepts both the canonical "allow" key and the "talk" alias
+// from Flatpak-style terminology, and rejects unknown keys. Omitted fields
+// keep the prefilled default values.
+func (d *DBusProfile) UnmarshalJSON(data []byte) error {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	for key := range raw {
+		switch key {
+		case "mode", "allow", "talk", "own":
+		default:
+			return fmt.Errorf("unknown dbus profile field %q", key)
+		}
+	}
+	if rawMode, ok := raw["mode"]; ok {
+		if err := json.Unmarshal(rawMode, &d.Mode); err != nil {
+			return err
+		}
+	}
+	allowRaw, hasAllow := raw["allow"]
+	talkRaw, hasTalk := raw["talk"]
+	if hasAllow && hasTalk {
+		return errors.New("dbus profile cannot set both allow and talk")
+	}
+	if hasAllow {
+		if err := json.Unmarshal(allowRaw, &d.Allow); err != nil {
+			return err
+		}
+	} else if hasTalk {
+		if err := json.Unmarshal(talkRaw, &d.Allow); err != nil {
+			return err
+		}
+	}
+	if rawOwn, ok := raw["own"]; ok {
+		if err := json.Unmarshal(rawOwn, &d.Own); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Default returns the built-in defaults with the hardened profile as default.
@@ -146,7 +267,8 @@ func DefaultIsolated() IsolatedProfile {
 		},
 		DBus: DBusProfile{
 			Mode:  DBusModeProxy,
-			Allow: []string{},
+			Allow: DefaultDBusTalkAllowlist(),
+			Own:   []string{},
 		},
 		Privileged:   false,
 		ExtraVolumes: []VolumeMount{},
@@ -161,7 +283,10 @@ func normalize(p *Profile) {
 		p.Isolated.ExtraVolumes = []VolumeMount{}
 	}
 	if p.Isolated.DBus.Allow == nil {
-		p.Isolated.DBus.Allow = []string{}
+		p.Isolated.DBus.Allow = DefaultDBusTalkAllowlist()
+	}
+	if p.Isolated.DBus.Own == nil {
+		p.Isolated.DBus.Own = []string{}
 	}
 }
 
@@ -306,15 +431,28 @@ func (ip IsolatedProfile) Validate(realHome string) error {
 	if len(ip.DBus.Allow) > maxDBusAllow {
 		return fmt.Errorf("dbus allowlist has %d entries (max %d)", len(ip.DBus.Allow), maxDBusAllow)
 	}
+	if len(ip.DBus.Own) > maxDBusAllow {
+		return fmt.Errorf("dbus own list has %d entries (max %d)", len(ip.DBus.Own), maxDBusAllow)
+	}
 	seenDBus := map[string]bool{}
 	for _, name := range ip.DBus.Allow {
-		if len(name) > maxDBusNameLen || !dbusNameRe.MatchString(name) {
-			return fmt.Errorf("invalid dbus allowlist name %q", name)
+		if err := validateDBusPolicyName(name); err != nil {
+			return fmt.Errorf("dbus allowlist: %w", err)
 		}
 		if seenDBus[name] {
 			return fmt.Errorf("duplicate dbus allowlist name %q", name)
 		}
 		seenDBus[name] = true
+	}
+	seenOwn := map[string]bool{}
+	for _, name := range ip.DBus.Own {
+		if err := validateDBusPolicyName(name); err != nil {
+			return fmt.Errorf("dbus own list: %w", err)
+		}
+		if seenOwn[name] {
+			return fmt.Errorf("duplicate dbus own name %q", name)
+		}
+		seenOwn[name] = true
 	}
 	if len(ip.Home.Shares) > maxVolumes {
 		return fmt.Errorf("too many home shares (%d, max %d)", len(ip.Home.Shares), maxVolumes)

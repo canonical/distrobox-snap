@@ -197,6 +197,9 @@ func TestSnapcraftMetadata(t *testing.T) {
 	if strings.Contains(content, "- audio-record") {
 		t.Fatal("snapcraft.yaml must not declare/connect audio-record")
 	}
+	if !strings.Contains(content, "- xdg-dbus-proxy") {
+		t.Fatal("snapcraft.yaml must stage xdg-dbus-proxy for the isolated D-Bus proxy")
+	}
 
 	plug := topPlugs["ubuntu-toolbox-seed"]
 	if plug == nil {

@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/canonical/distrobox-snap/internal/dbusproxy"
 	"github.com/canonical/distrobox-snap/internal/isolated"
 	"github.com/canonical/distrobox-snap/internal/profile"
 	"github.com/canonical/distrobox-snap/internal/protocol"
@@ -157,6 +158,12 @@ type DistroboxBackend struct {
 	// HostRoot overrides the feature-resolution host root in tests; empty
 	// means "/".
 	HostRoot string
+	// ProxyManager manages per-container filtered D-Bus proxies for isolated
+	// containers. Required when an isolated snapshot has dbus.mode=proxy.
+	ProxyManager *dbusproxy.Manager
+	// RuntimeBase overrides /run/user/<uid> for isolated D-Bus proxy paths in
+	// tests; empty derives it from the uid.
+	RuntimeBase string
 }
 
 // autoCreateMu serializes auto-create across DistroboxBackend values in this
@@ -277,6 +284,19 @@ func (b DistroboxBackend) isolatedCommand(container string, env []string, workDi
 	snapshot, err := profile.LoadSnapshot(snapshotPath, container, snap.RealHome)
 	if err != nil {
 		return nil, fmt.Errorf("load isolated profile snapshot for %q: %w", container, err)
+	}
+	if snapshot.Isolated == nil {
+		return nil, fmt.Errorf("isolated snapshot for %q has no isolated profile", container)
+	}
+	if snapshot.Isolated.DBus.Mode == profile.DBusModeProxy {
+		if b.ProxyManager == nil {
+			return nil, errors.New("isolated D-Bus proxy manager is not configured")
+		}
+		if _, err := b.ProxyManager.Ensure(context.Background(), container, snapshot.Isolated.DBus); err != nil {
+			return nil, fmt.Errorf("start isolated D-Bus proxy for %q: %w", container, err)
+		}
+	} else if b.ProxyManager != nil {
+		b.ProxyManager.Stop(container)
 	}
 	podman := b.PodmanBinary
 	if podman == "" {
@@ -431,7 +451,10 @@ func (b DistroboxBackend) ensureContainer(container string, env []string) (strin
 		}
 		return classifyProfileLabels(labels)
 	case 1:
-		// Missing; fall through to the offline create path.
+		// Missing; clean any stale proxy state before the offline create path.
+		if b.ProxyManager != nil {
+			b.ProxyManager.Remove(container)
+		}
 	default:
 		return "", fmt.Errorf("check container %q: podman exit %d: %s", container, res.ExitCode, commandOutput(res))
 	}
@@ -471,15 +494,16 @@ func (b DistroboxBackend) ensureContainer(container string, env []string) (strin
 			return "", fmt.Errorf("resolve isolated profile: %w", err)
 		}
 		creator := &isolated.Creator{
-			Env:      *b.SnapEnv,
-			Podman:   podman,
-			BaseEnv:  env,
-			Runner:   isolatedRunnerAdapter{r: runner},
-			UID:      b.effectiveUID(),
-			GID:      b.effectiveGID(),
-			HostRoot: b.HostRoot,
-			Timeout:  timeout,
-			Logger:   b.logger().Printf,
+			Env:         *b.SnapEnv,
+			Podman:      podman,
+			BaseEnv:     env,
+			Runner:      isolatedRunnerAdapter{r: runner},
+			UID:         b.effectiveUID(),
+			GID:         b.effectiveGID(),
+			HostRoot:    b.HostRoot,
+			RuntimeBase: b.RuntimeBase,
+			Timeout:     timeout,
+			Logger:      b.logger().Printf,
 		}
 		if err := creator.CreateWithProfile(ctx, isolated.CreateOptions{
 			Container:  container,

@@ -10,7 +10,9 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 
+	"github.com/canonical/distrobox-snap/internal/dbusproxy"
 	"github.com/canonical/distrobox-snap/internal/profile"
 	"github.com/canonical/distrobox-snap/internal/protocol"
 	"github.com/canonical/distrobox-snap/internal/server"
@@ -69,6 +71,7 @@ func minimalIsolatedProfile() profile.IsolatedProfile {
 	p.Display.Wayland = false
 	p.Audio.PipeWire = false
 	p.Audio.Pulse = false
+	p.DBus.Mode = profile.DBusModeNone
 	return p
 }
 
@@ -410,5 +413,191 @@ func TestBuildChildEnvStillPreservesClassicBaseAndClientOverlay(t *testing.T) {
 	m := mapOf(env)
 	if m["TERM"] != "xterm" || m["DBUS_SESSION_BUS_ADDRESS"] != "unix:path=/x" {
 		t.Fatalf("BuildChildEnv = %v", env)
+	}
+}
+
+func makeBackendFakeProxy(t *testing.T, fail bool) string {
+	t.Helper()
+	dir := t.TempDir()
+	script := filepath.Join(dir, "xdg-dbus-proxy")
+	content := "#!/bin/sh\n: > \"$3\"\nprintf x >&3\nwhile :; do sleep 1; done\n"
+	if fail {
+		content = "#!/bin/sh\necho backend fake proxy failure >&2\nexit 9\n"
+	}
+	if err := os.WriteFile(script, []byte(content), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return script
+}
+
+func TestDistroboxBackendStartsDBusProxyBeforeIsolatedExec(t *testing.T) {
+	env := isolatedTestSnapEnv(t)
+	p := minimalIsolatedProfile()
+	p.DBus.Mode = profile.DBusModeProxy
+	p.DBus.Allow = []string{"org.freedesktop.Notifications", "org.mpris.MediaPlayer2.*"}
+	configPath := writeIsolatedConfig(t, env, func(ip *profile.IsolatedProfile) { *ip = p })
+	rt := profile.Runtime{UID: 1000, User: "alice", UserHome: "/home/alice", HostHome: env.RealHome}
+	writeSnapshotFor(t, env, "ubuntu", p, rt)
+	runtimeBase := t.TempDir()
+	proxyScript := makeBackendFakeProxy(t, false)
+	proxyDir := filepath.Join(runtimeBase, "snap.distrobox", "dbus-proxy", "ubuntu")
+	socket := filepath.Join(proxyDir, "bus")
+	proxyMgr, err := dbusproxy.NewManager(dbusproxy.Config{
+		Env:             env,
+		UID:             1000,
+		Binary:          proxyScript,
+		RuntimeBase:     runtimeBase,
+		ReadyTimeout:    time.Second,
+		StopTimeout:     100 * time.Millisecond,
+		MonitorInterval: -1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = proxyMgr.Close() })
+
+	sawProxyBeforeExec := false
+	runner := &fakeRunner{run: func(ctx context.Context, argv []string, commandEnv []string) (server.RunResult, error) {
+		cmd := strings.Join(argv, " ")
+		switch cmd {
+		case "podman container exists ubuntu":
+			return server.RunResult{ExitCode: 0}, nil
+		case "podman inspect --type container --format json ubuntu":
+			return inspectLabelsResult(map[string]string{"distrobox.snap.profile": "isolated"}), nil
+		case "podman inspect --type container --format {{.State.Status}} ubuntu":
+			if _, err := os.Lstat(socket); err != nil {
+				t.Errorf("proxy socket/readiness missing before container start: %v", err)
+			} else {
+				sawProxyBeforeExec = true
+			}
+			return server.RunResult{Stdout: "running\n"}, nil
+		case "podman logs ubuntu":
+			return server.RunResult{Stdout: "container_setup_done\n"}, nil
+		default:
+			t.Fatalf("unexpected command %q", argv)
+			return server.RunResult{}, nil
+		}
+	}}
+	snapEnv := env
+	b := &server.DistroboxBackend{
+		PodmanBinary:      "podman",
+		SnapEnv:           &snapEnv,
+		ProfileConfigPath: configPath,
+		ProxyManager:      proxyMgr,
+		WorkDir:           env.RealHome,
+		Runner:            runner,
+		UID:               1000,
+		GID:               1000,
+		SetupPollInterval: 1,
+	}
+	sessionEnv := []string{
+		"HOME=" + env.RealHome,
+		"TERM=xterm-256color",
+		"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus",
+		"SSH_AUTH_SOCK=/secret",
+	}
+	cmd, err := b.CommandWithEnv("ubuntu", sessionEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sawProxyBeforeExec {
+		t.Fatal("proxy was not started before container start/exec")
+	}
+	joined := strings.Join(cmd.Args, " ")
+	if !strings.Contains(joined, "--env=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/toolbox-dbus/bus") {
+		t.Fatalf("isolated exec missing proxy bus env: %v", cmd.Args)
+	}
+	if strings.Contains(joined, "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus") {
+		t.Fatalf("isolated exec leaked host bus env: %v", cmd.Args)
+	}
+	if strings.Contains(joined, "SSH_AUTH_SOCK") {
+		t.Fatalf("isolated exec leaked SSH_AUTH_SOCK: %v", cmd.Args)
+	}
+	info, err := os.Stat(proxyDir)
+	if err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
+		t.Fatalf("proxy dir = %v, %v, want 0700 dir", info, err)
+	}
+}
+
+func TestDistroboxBackendDBusProxyFailureStopsSession(t *testing.T) {
+	env := isolatedTestSnapEnv(t)
+	p := minimalIsolatedProfile()
+	p.DBus.Mode = profile.DBusModeProxy
+	configPath := writeIsolatedConfig(t, env, func(ip *profile.IsolatedProfile) { *ip = p })
+	rt := profile.Runtime{UID: 1000, User: "alice", UserHome: "/home/alice", HostHome: env.RealHome}
+	writeSnapshotFor(t, env, "ubuntu", p, rt)
+	proxyMgr, err := dbusproxy.NewManager(dbusproxy.Config{
+		Env:             env,
+		UID:             1000,
+		Binary:          makeBackendFakeProxy(t, true),
+		RuntimeBase:     t.TempDir(),
+		ReadyTimeout:    time.Second,
+		StopTimeout:     100 * time.Millisecond,
+		MonitorInterval: -1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = proxyMgr.Close() })
+	runner := &fakeRunner{run: func(ctx context.Context, argv []string, commandEnv []string) (server.RunResult, error) {
+		cmd := strings.Join(argv, " ")
+		switch cmd {
+		case "podman container exists ubuntu":
+			return server.RunResult{ExitCode: 0}, nil
+		case "podman inspect --type container --format json ubuntu":
+			return inspectLabelsResult(map[string]string{"distrobox.snap.profile": "isolated"}), nil
+		default:
+			t.Fatalf("session proceeded despite proxy failure: %q", argv)
+			return server.RunResult{}, nil
+		}
+	}}
+	snapEnv := env
+	b := &server.DistroboxBackend{
+		PodmanBinary:      "podman",
+		SnapEnv:           &snapEnv,
+		ProfileConfigPath: configPath,
+		ProxyManager:      proxyMgr,
+		WorkDir:           env.RealHome,
+		Runner:            runner,
+		UID:               1000,
+		GID:               1000,
+	}
+	_, err = b.CommandWithEnv("ubuntu", []string{"HOME=" + env.RealHome, "TERM=xterm"})
+	if err == nil || !strings.Contains(err.Error(), "start isolated D-Bus proxy") || !strings.Contains(err.Error(), "backend fake proxy failure") {
+		t.Fatalf("proxy failure error = %v", err)
+	}
+}
+
+func TestDistroboxBackendProxyModeRequiresManager(t *testing.T) {
+	env := isolatedTestSnapEnv(t)
+	p := minimalIsolatedProfile()
+	p.DBus.Mode = profile.DBusModeProxy
+	configPath := writeIsolatedConfig(t, env, func(ip *profile.IsolatedProfile) { *ip = p })
+	rt := profile.Runtime{UID: 1000, User: "alice", UserHome: "/home/alice", HostHome: env.RealHome}
+	writeSnapshotFor(t, env, "ubuntu", p, rt)
+	runner := &fakeRunner{run: func(ctx context.Context, argv []string, commandEnv []string) (server.RunResult, error) {
+		cmd := strings.Join(argv, " ")
+		switch cmd {
+		case "podman container exists ubuntu":
+			return server.RunResult{ExitCode: 0}, nil
+		case "podman inspect --type container --format json ubuntu":
+			return inspectLabelsResult(map[string]string{"distrobox.snap.profile": "isolated"}), nil
+		default:
+			t.Fatalf("unexpected command %q", argv)
+			return server.RunResult{}, nil
+		}
+	}}
+	snapEnv := env
+	b := &server.DistroboxBackend{
+		PodmanBinary:      "podman",
+		SnapEnv:           &snapEnv,
+		ProfileConfigPath: configPath,
+		WorkDir:           env.RealHome,
+		Runner:            runner,
+		UID:               1000,
+		GID:               1000,
+	}
+	if _, err := b.CommandWithEnv("ubuntu", []string{"HOME=" + env.RealHome, "TERM=xterm"}); err == nil || !strings.Contains(err.Error(), "proxy manager is not configured") {
+		t.Fatalf("missing proxy manager error = %v", err)
 	}
 }

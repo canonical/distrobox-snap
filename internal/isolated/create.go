@@ -128,6 +128,7 @@ type CreateSpec struct {
 	HostHome       string // host real home (used only for home mode host)
 	IsolatedHome   string // private host home (used only for home mode isolated)
 	RuntimeHostDir string
+	DBusProxyDir   string // host proxy dir bound at /run/user/<uid>/toolbox-dbus (proxy mode)
 	Features       Features
 	DistroboxInit  string // defaults to $SNAP_USER_COMMON/distrobox-scripts/distrobox-init
 }
@@ -184,6 +185,20 @@ func BuildCreateArgs(spec CreateSpec) ([]string, error) {
 		return nil, fmt.Errorf("isolated create: invalid home source %q", homeSource)
 	}
 
+	dbusMode := spec.Profile.DBus.Mode
+	if dbusMode == "" {
+		dbusMode = profile.DBusModeProxy
+	}
+	switch dbusMode {
+	case profile.DBusModeProxy:
+		if spec.DBusProxyDir == "" || !filepath.IsAbs(spec.DBusProxyDir) || strings.ContainsAny(spec.DBusProxyDir, "\x00\r\n") {
+			return nil, fmt.Errorf("isolated create: invalid dbus proxy directory %q", spec.DBusProxyDir)
+		}
+	case profile.DBusModeNone:
+	default:
+		return nil, fmt.Errorf("isolated create: invalid dbus mode %q", dbusMode)
+	}
+
 	labelArgs, err := snapenv.LabelArgsForProfile(profile.ProfileIsolated)
 	if err != nil {
 		return nil, err
@@ -209,6 +224,11 @@ func BuildCreateArgs(spec CreateSpec) ([]string, error) {
 		"--env", "USER="+spec.User.Name,
 		"--env", "container=podman",
 		"--env", "CONTAINER_ID="+spec.Container,
+	)
+	if dbusMode == profile.DBusModeProxy {
+		args = append(args, "--env", "DBUS_SESSION_BUS_ADDRESS="+snapenv.DBusContainerBusAddress(spec.User.UID))
+	}
+	args = append(args,
 		"--env", "TERMINFO_DIRS=/usr/share/terminfo",
 		"--volume", "/dev/null:/run/.distrobox.rootless:ro",
 		"--volume", "/dev/null:/run/.distrobox.isolated:ro",
@@ -216,6 +236,9 @@ func BuildCreateArgs(spec CreateSpec) ([]string, error) {
 		"--volume", volumeArg(homeSource, spec.User.Home, false),
 		"--volume", volumeArg(spec.RuntimeHostDir, fmt.Sprintf("/run/user/%d", spec.User.UID), false),
 	)
+	if dbusMode == profile.DBusModeProxy {
+		args = append(args, "--volume", volumeArg(spec.DBusProxyDir, snapenv.DBusContainerProxyDir(spec.User.UID), true))
+	}
 	for _, m := range spec.Features.Mounts {
 		if m.Source == "" || m.Target == "" || !filepath.IsAbs(m.Source) || !filepath.IsAbs(m.Target) ||
 			strings.ContainsAny(m.Source+m.Target, "\x00\r\n") {
@@ -254,15 +277,16 @@ func BuildCreateArgs(spec CreateSpec) ([]string, error) {
 
 // Creator creates isolated containers directly with the snap podman wrapper.
 type Creator struct {
-	Env      snapenv.Env
-	Podman   string
-	BaseEnv  []string
-	Runner   Runner
-	UID      int
-	GID      int
-	HostRoot string // "/" in production; fake root in tests
-	Timeout  time.Duration
-	Logger   func(format string, args ...any)
+	Env         snapenv.Env
+	Podman      string
+	BaseEnv     []string
+	Runner      Runner
+	UID         int
+	GID         int
+	HostRoot    string // "/" in production; fake root in tests
+	RuntimeBase string // override /run/user/<uid> in tests for the D-Bus proxy dir
+	Timeout     time.Duration
+	Logger      func(format string, args ...any)
 }
 
 func (c *Creator) loggerf(format string, args ...any) {
@@ -309,6 +333,26 @@ func ensurePlaceholder(path string) error {
 		return err
 	}
 	return f.Close()
+}
+
+func ensurePrivateDir(dir string) error {
+	if dir == "" || !filepath.IsAbs(dir) {
+		return fmt.Errorf("invalid directory path %q", dir)
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("path %s is not a directory", dir)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return err
+	}
+	return nil
 }
 
 func validateRelativePlaceholder(rel string) error {
@@ -410,6 +454,26 @@ func (c *Creator) createWithProfile(ctx context.Context, opts CreateOptions, use
 	if info, err := os.Lstat(runtimeHostDir); err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("isolated runtime dir %s is not a directory", runtimeHostDir)
 	}
+	var dbusProxyDir string
+	if p.DBus.Mode == profile.DBusModeProxy {
+		runtimeBase := c.RuntimeBase
+		if runtimeBase == "" {
+			runtimeBase = snapenv.HostRuntimeDir(user.UID)
+		}
+		dbusProxyDir, err = c.Env.DBusProxyDirIn(runtimeBase, opts.Container)
+		if err != nil {
+			return err
+		}
+		if err := ensurePrivateDir(dbusProxyDir); err != nil {
+			return fmt.Errorf("prepare dbus proxy dir %s: %w", dbusProxyDir, err)
+		}
+		// Create the nested mount target placeholder inside the private
+		// runtime directory so the directory bind works after the parent
+		// /run/user/<uid> mount is applied.
+		if err := ensurePrivateDir(filepath.Join(runtimeHostDir, "toolbox-dbus")); err != nil {
+			return fmt.Errorf("prepare dbus mount placeholder: %w", err)
+		}
+	}
 	hostRoot := c.HostRoot
 	if hostRoot == "" {
 		hostRoot = "/"
@@ -441,6 +505,7 @@ func (c *Creator) createWithProfile(ctx context.Context, opts CreateOptions, use
 		HostHome:       c.Env.RealHome,
 		IsolatedHome:   isolatedHome,
 		RuntimeHostDir: runtimeHostDir,
+		DBusProxyDir:   dbusProxyDir,
 		Features:       features,
 	}
 	argv, err := BuildCreateArgs(spec)

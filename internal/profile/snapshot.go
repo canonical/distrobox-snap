@@ -61,7 +61,10 @@ func normalizeProfile(ip *IsolatedProfile) {
 		ip.ExtraVolumes = []VolumeMount{}
 	}
 	if ip.DBus.Allow == nil {
-		ip.DBus.Allow = []string{}
+		ip.DBus.Allow = DefaultDBusTalkAllowlist()
+	}
+	if ip.DBus.Own == nil {
+		ip.DBus.Own = []string{}
 	}
 }
 

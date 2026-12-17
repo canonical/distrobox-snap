@@ -158,6 +158,9 @@ func BuildExecEnv(snap profile.Snapshot, sessionEnv []string, xauthAvailable boo
 	if snap.Isolated.Audio.Pulse && rt.Pulse {
 		out["PULSE_SERVER"] = fmt.Sprintf("unix:/run/user/%d/pulse/native", uid)
 	}
+	if snap.Isolated.DBus.Mode == profile.DBusModeProxy {
+		out["DBUS_SESSION_BUS_ADDRESS"] = snapenv.DBusContainerBusAddress(uid)
+	}
 	keys := make([]string, 0, len(out))
 	for k := range out {
 		keys = append(keys, k)
