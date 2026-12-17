@@ -8,21 +8,27 @@ signals.
 ## Transport and security
 
 - Unix domain socket, `SOCK_STREAM`, created by `toolboxd` with mode `0600`
-  in a directory controlled by the user (default
-  `$XDG_RUNTIME_DIR/toolbox.sock`).
+  from the start via a temporary umask (no chmod-by-path race) in a directory
+  that must be owned by the daemon user and not group/world writable
+  (default `$XDG_RUNTIME_DIR/toolbox.sock`).
 - On every accepted connection the server checks peer credentials with
   `SO_PEERCRED`. The peer UID must equal the daemon's configured allowed UID
   (the current user). Otherwise the server sends an `Error` frame with code
   `permission` and closes the connection.
-- The socket path is removed at orderly daemon shutdown. An existing stale
-  socket owned by the current user is replaced at startup; a non-socket file
-  or a socket owned by another user is never replaced.
+- The socket path is removed at orderly daemon shutdown only if it still
+  matches the daemon's socket identity. At startup an existing path is
+  probed with a short `DialTimeout`: a live socket is refused (no unlink), a
+  refused (stale) socket owned by the current user is re-checked by identity
+  and replaced, and a non-socket, symlink, or other-user socket is never
+  replaced.
 - No client-controlled command, argv or container name exists in the
   protocol. The server's configured default container is the only scope.
-- Environment variables are limited to an allowlist; `SNAP*` and `LD_*`
-  variables are scrubbed from the daemon environment before spawning the
-  child.
-- All frame sizes and fields are bounded (see limits below).
+- Environment variables are limited to an allowlist and 32 entries; `SNAP*`
+  and `LD_*` variables are scrubbed from the daemon environment before
+  spawning the child.
+- All frame sizes and fields are bounded (see limits below). Server frame
+  writes carry a write timeout (default 5s); a non-reading client is dropped
+  and its session terminated rather than blocking the server.
 
 ## Framing
 
@@ -37,8 +43,10 @@ byte   payload[payload_length]
 - Maximum frame payload: 65,536 bytes. Larger lengths are rejected before
   allocating the payload.
 - Unknown message types are rejected.
-- Truncated headers/payloads close the connection (a protocol error may be
-  sent if the stream is still open).
+- After the handshake, malformed, oversized, unknown or truncated frames get
+  an `Error(protocol)` frame when the stream's write side is still open, then
+  the session is terminated. A clean EOF at a frame boundary is a client
+  disconnect, not a protocol error.
 - A single connection carries one handshake and one session.
 
 ## Message types
@@ -62,7 +70,9 @@ width.
 
 ### `Start` environment entries
 
-`envCount` is at most 32. Each entry is:
+`envCount` is at most 32. The client enforces the cap before sending (it
+keeps `TERM`, `COLORTERM` and `LANG` and includes sorted `LC_*` variables up
+to the limit), and the server rejects larger counts. Each entry is:
 
 ```
 uint16 keyLen
@@ -104,10 +114,14 @@ allowlisted variables (client values win for the same key).
 | 2      | SIGINT |
 | 3      | SIGQUIT |
 | 15     | SIGTERM |
-| 20     | SIGTSTP |
 
 The server sends the signal to the child's process group (`kill(-pid, sig)`).
-No other signals are accepted.
+No other signals are accepted. `SIGTSTP`/`SIGCONT` job-control signalling is
+intentionally unsupported (there is no resume path); `SIGTSTP` is rejected as
+a protocol error. The client catches and ignores an external `SIGTSTP` rather
+than forwarding it or suspending with the terminal raw. Typed Ctrl-Z bytes
+still travel as `Data` into the server PTY line discipline, where an
+interactive shell can manage its own jobs.
 
 ### Exit status
 
@@ -166,26 +180,36 @@ handshake timeout (default 5 seconds).
 - Client `EOF` means the client will send no more stdin data. The server
   ignores later `Data` frames on that connection and keeps relaying PTY
   output.
-- If the PTY line discipline is in canonical mode, the server writes the
-  current `VEOF` character (normally `^D`) to the PTY once so blocked
-  canonical readers observe EOF. In non-canonical mode (for example a
-  readline-enabled shell), only relay input is closed.
-- The client sends `EOF` when its stdin returns end-of-file, but keeps the
-  socket open and continues reading until `Exit` and transport EOF, so
-  trailing output and exit status are not lost.
+- If the PTY line discipline is in canonical mode and `VEOF` is enabled, the
+  server writes two `VEOF` characters (normally two `^D` bytes). Two are
+  needed when a partial line is pending: the first makes the partial line
+  available to the reader, the second signals end-of-file. If `VEOF` is
+  disabled (`Cc[VEOF] == 0`, `_POSIX_VDISABLE`), no bytes are injected and
+  only relay input is closed. In non-canonical mode (for example a
+  readline-enabled shell), only relay input is closed as well.
+- The client sends `EOF` when its stdin returns EOF or another read error
+  (closed pipe, hung-up tty), but keeps the socket open and continues reading
+  until `Exit` and transport EOF, so trailing output and exit status are not
+  lost.
 
 ### Termination and disconnect
 
 - On client `Close`, transport disconnect, protocol violation, or daemon
-  shutdown with an active child, the server sends `SIGHUP` to the child's
-  process group, then `SIGTERM` after the terminate grace period, then
-  `SIGKILL`, reaping the child and closing the PTY.
+  shutdown while the direct child is alive, the server sends `SIGHUP` to the
+  child's process group, then `SIGTERM` after the terminate grace period, then
+  `SIGKILL`, reaping the direct child and closing the PTY.
+- Escalation stops once the direct child has been reaped. Later timers never
+  signal the process group again (avoiding PID-reuse races and not killing
+  background processes left in the group). A background process can therefore
+  outlive the direct child; if it keeps the PTY slave open, output draining
+  stops after the drain timeout, the server closes the PTY master (waking the
+  reader goroutine) and the session still ends with `Exit`. Such background
+  processes are not tracked or killed after the direct child exits.
 - The daemon stays running after a session ends or a client disconnects and
   accepts new connections. Daemon shutdown closes the listener, terminates
   active sessions, removes the socket and exits.
-- If a child exits while a background process still holds the PTY slave open,
-  output draining stops after the drain timeout and the session still ends
-  with `Exit`.
+- If a non-reading client blocks session output writes, the write timeout
+  drops the connection and initiates the same termination path.
 
 ## Limits summary
 
@@ -198,3 +222,4 @@ handshake timeout (default 5 seconds).
   `^[a-zA-Z0-9]+([._-][a-zA-Z0-9]+)*$`.
 - Concurrent sessions: server-configurable (default 16); excess connections
   receive `Error(busy)` and are closed.
+- Server frame write timeout: default 5 seconds.

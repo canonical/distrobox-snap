@@ -68,26 +68,30 @@ func TestMain(m *testing.M) {
 
 func shortDir(t *testing.T) string {
 	t.Helper()
-	base := os.Getenv("TOOLBOX_TEST_TMPDIR")
-	if base == "" {
-		base = os.TempDir()
+	var bases []string
+	if b := os.Getenv("TOOLBOX_TEST_TMPDIR"); b != "" {
+		bases = append(bases, b)
 	}
-	dir, err := os.MkdirTemp(base, "tb-")
-	if err != nil || len(dir)+24 > 100 {
-		if err == nil {
-			_ = os.RemoveAll(dir)
+	if b := os.TempDir(); len(bases) == 0 || bases[len(bases)-1] != b {
+		bases = append(bases, b)
+	}
+	var lastErr error
+	for _, base := range bases {
+		dir, err := os.MkdirTemp(base, "t")
+		if err != nil {
+			lastErr = err
+			continue
 		}
-		fallback := "/var/tmp/opencode"
-		if fi, serr := os.Stat(fallback); serr != nil || !fi.IsDir() {
-			fallback = os.TempDir()
+		if len(filepath.Join(dir, "s")) <= 100 {
+			dir := dir
+			t.Cleanup(func() { _ = os.RemoveAll(dir) })
+			return dir
 		}
-		dir, err = os.MkdirTemp(fallback, "tb-")
+		_ = os.RemoveAll(dir)
+		lastErr = fmt.Errorf("path under %q is too long for a unix socket", base)
 	}
-	if err != nil {
-		t.Fatalf("MkdirTemp: %v", err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	return dir
+	t.Fatalf("no short temporary directory for unix socket (set TOOLBOX_TEST_TMPDIR or TMPDIR): %v", lastErr)
+	return ""
 }
 
 type syncBuffer struct {
@@ -213,10 +217,10 @@ func newPTYClient(t *testing.T, socketPath string, env []string, rows, cols uint
 	if err != nil {
 		t.Fatalf("pty.Open: %v", err)
 	}
-	if err := pty.SetWinsize(slave.Fd(), pty.Winsize{Rows: rows, Cols: cols}); err != nil {
+	if err := pty.SetWinsizeFile(slave, pty.Winsize{Rows: rows, Cols: cols}); err != nil {
 		t.Fatalf("SetWinsize: %v", err)
 	}
-	orig, err := pty.GetTermios(slave.Fd())
+	orig, err := pty.GetTermiosFile(slave)
 	if err != nil {
 		t.Fatalf("GetTermios: %v", err)
 	}
@@ -311,7 +315,7 @@ func (pc *ptyClient) send(s string) {
 
 func (pc *ptyClient) setSize(rows, cols uint16) {
 	pc.t.Helper()
-	if err := pty.SetWinsize(pc.master.Fd(), pty.Winsize{Rows: rows, Cols: cols}); err != nil {
+	if err := pty.SetWinsizeFile(pc.master, pty.Winsize{Rows: rows, Cols: cols}); err != nil {
 		pc.t.Fatalf("SetWinsize local: %v", err)
 	}
 }
@@ -320,7 +324,7 @@ func (pc *ptyClient) waitRaw(timeout time.Duration) {
 	pc.t.Helper()
 	deadline := time.Now().Add(timeout)
 	for {
-		tm, err := pty.GetTermios(pc.slave.Fd())
+		tm, err := pty.GetTermiosFile(pc.slave)
 		if err == nil &&
 			tm.Lflag&(syscall.ICANON|syscall.ECHO|syscall.ISIG|syscall.IEXTEN) == 0 &&
 			tm.Iflag&syscall.ICRNL == 0 &&
@@ -356,7 +360,7 @@ func (pc *ptyClient) waitExit(timeout time.Duration) int {
 
 func (pc *ptyClient) assertRestored() {
 	pc.t.Helper()
-	got, err := pty.GetTermios(pc.slave.Fd())
+	got, err := pty.GetTermiosFile(pc.slave)
 	if err != nil {
 		pc.t.Fatalf("GetTermios: %v", err)
 	}
@@ -597,10 +601,140 @@ func runShellNoTTY(t *testing.T, socketPath string, stdin string) (string, strin
 	return "", "", -1
 }
 
+func TestStalledStdoutSIGTERMRestoresTerminal(t *testing.T) {
+	yesPath, err := exec.LookPath("yes")
+	if err != nil {
+		dir := shortDir(t)
+		yesPath = filepath.Join(dir, "spam.sh")
+		if werr := os.WriteFile(yesPath, []byte("#!/bin/sh\nwhile :; do printf '%0400d\\n' 0; done\n"), 0755); werr != nil {
+			t.Fatal(werr)
+		}
+	}
+	d := startDaemon(t, []string{"-backend", "exec", "-backend-cmd", yesPath}, serverEnv())
+
+	master, slave, err := pty.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer master.Close()
+	defer slave.Close()
+	if err := pty.SetWinsizeFile(slave, pty.Winsize{Rows: 24, Cols: 80}); err != nil {
+		t.Fatal(err)
+	}
+	orig, err := pty.GetTermiosFile(slave)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readEnd, writeEnd, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer readEnd.Close()
+
+	cmd := exec.Command(toolboxShellPath, "-socket", d.path)
+	cmd.Env = defaultClientEnv()
+	cmd.Stdin = slave
+	cmd.Stdout = writeEnd
+	cmd.Stderr = writeEnd
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Setctty: true, Ctty: 0}
+	if err := cmd.Start(); err != nil {
+		_ = writeEnd.Close()
+		t.Fatal(err)
+	}
+	_ = writeEnd.Close()
+	waited := make(chan error, 1)
+	go func() { waited <- cmd.Wait() }()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		tm, terr := pty.GetTermiosFile(slave)
+		if terr == nil && tm.Lflag&(syscall.ICANON|syscall.ECHO|syscall.ISIG) == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			_ = cmd.Process.Kill()
+			<-waited
+			t.Fatalf("client never entered raw mode: %+v err=%v", tm, terr)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// Give the server and client time to fill the stdout pipe so the client's
+	// main goroutine is blocked writing to stdout.
+	time.Sleep(300 * time.Millisecond)
+	select {
+	case err := <-waited:
+		t.Fatalf("client exited early before SIGTERM: %v", err)
+	default:
+	}
+
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatalf("signal client: %v", err)
+	}
+	start := time.Now()
+	var waitErr error
+	select {
+	case waitErr = <-waited:
+	case <-time.After(2 * time.Second):
+		_ = cmd.Process.Kill()
+		<-waited
+		t.Fatal("client did not exit promptly on SIGTERM with stalled stdout")
+	}
+	elapsed := time.Since(start)
+	code := 0
+	if waitErr != nil {
+		var ee *exec.ExitError
+		if errors.As(waitErr, &ee) {
+			code = ee.ExitCode()
+		} else {
+			t.Fatalf("wait client: %v", waitErr)
+		}
+	}
+	if code != 143 {
+		t.Fatalf("exit code = %d, want 143", code)
+	}
+	if elapsed > 1500*time.Millisecond {
+		t.Fatalf("SIGTERM exit took %v with stalled stdout", elapsed)
+	}
+	got, err := pty.GetTermiosFile(slave)
+	if err != nil {
+		t.Fatalf("GetTermiosFile: %v", err)
+	}
+	if got.Iflag != orig.Iflag || got.Oflag != orig.Oflag ||
+		got.Cflag != orig.Cflag || got.Lflag != orig.Lflag ||
+		got.Cc != orig.Cc {
+		t.Fatalf("terminal not restored after stalled-stdout SIGTERM:\n got=%+v\nwant=%+v", got, orig)
+	}
+}
+
+func TestSignalTSTPIgnoredNoWedge(t *testing.T) {
+	d := startDaemon(t, []string{"-backend", "exec", "-backend-cmd", "/bin/sh -i"}, serverEnv())
+	pc := newPTYClient(t, d.path, defaultClientEnv(), 24, 80)
+	pc.waitRaw(3 * time.Second)
+	pc.send("echo BEFORE\n")
+	pc.waitOutput("BEFORE", 3*time.Second)
+
+	if err := pc.cmd.Process.Signal(syscall.SIGTSTP); err != nil {
+		t.Fatalf("signal client: %v", err)
+	}
+	time.Sleep(150 * time.Millisecond)
+	select {
+	case err := <-pc.exited:
+		t.Fatalf("client exited after SIGTSTP: %v", err)
+	default:
+	}
+	pc.send("echo AFTER\n")
+	pc.waitOutput("AFTER", 3*time.Second)
+	pc.send("exit 0\n")
+	if code := pc.waitExit(3 * time.Second); code != 0 {
+		t.Fatalf("exit = %d, output:\n%s", code, pc.output())
+	}
+	pc.assertRestored()
+}
+
 func TestClientHalfCloseAndExitStatus(t *testing.T) {
 	t.Run("stdin EOF reaches canonical reader", func(t *testing.T) {
 		d := startDaemon(t, []string{"-backend", "exec", "-backend-cmd", "/bin/cat"}, serverEnv())
-		stdout, stderr, code := runShellNoTTY(t, d.path, "hello pipe\n")
+		stdout, stderr, code := runShellNoTTY(t, d.path, "hello pipe")
 		if code != 0 {
 			t.Fatalf("exit = %d, stdout=%q stderr=%q", code, stdout, stderr)
 		}

@@ -10,6 +10,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,26 +25,30 @@ import (
 
 func shortDir(t *testing.T) string {
 	t.Helper()
-	base := os.Getenv("TOOLBOX_TEST_TMPDIR")
-	if base == "" {
-		base = os.TempDir()
+	var bases []string
+	if b := os.Getenv("TOOLBOX_TEST_TMPDIR"); b != "" {
+		bases = append(bases, b)
 	}
-	dir, err := os.MkdirTemp(base, "tb-")
-	if err != nil || len(dir)+24 > 100 {
-		if err == nil {
-			_ = os.RemoveAll(dir)
+	if b := os.TempDir(); len(bases) == 0 || bases[len(bases)-1] != b {
+		bases = append(bases, b)
+	}
+	var lastErr error
+	for _, base := range bases {
+		dir, err := os.MkdirTemp(base, "t")
+		if err != nil {
+			lastErr = err
+			continue
 		}
-		fallback := "/var/tmp/opencode"
-		if fi, serr := os.Stat(fallback); serr != nil || !fi.IsDir() {
-			fallback = os.TempDir()
+		if len(filepath.Join(dir, "s")) <= 100 {
+			dir := dir
+			t.Cleanup(func() { _ = os.RemoveAll(dir) })
+			return dir
 		}
-		dir, err = os.MkdirTemp(fallback, "tb-")
+		_ = os.RemoveAll(dir)
+		lastErr = fmt.Errorf("path under %q is too long for a unix socket", base)
 	}
-	if err != nil {
-		t.Fatalf("MkdirTemp: %v", err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir) })
-	return dir
+	t.Fatalf("no short temporary directory for unix socket (set TOOLBOX_TEST_TMPDIR or TMPDIR): %v", lastErr)
+	return ""
 }
 
 type testServer struct {
@@ -262,6 +268,470 @@ func (c *testClient) readError(timeout time.Duration) protocol.ErrorMessage {
 		c.t.Fatalf("expected Error frame, got %s", f.Type)
 	}
 	return *c.serverErr
+}
+
+func countGoroutinesContaining(substr string) int {
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			return strings.Count(string(buf[:n]), substr)
+		}
+		buf = make([]byte, len(buf)*2)
+	}
+}
+
+func timevalDuration(tv syscall.Timeval) time.Duration {
+	return time.Duration(tv.Sec)*time.Second + time.Duration(tv.Usec)*time.Microsecond
+}
+
+func cpuDelta(before, after syscall.Rusage) time.Duration {
+	return (timevalDuration(after.Utime) - timevalDuration(before.Utime)) +
+		(timevalDuration(after.Stime) - timevalDuration(before.Stime))
+}
+
+func procPgrp(pid int) (int, error) {
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		return 0, err
+	}
+	s := string(data)
+	i := strings.LastIndexByte(s, ')')
+	if i < 0 {
+		return 0, fmt.Errorf("malformed stat for %d", pid)
+	}
+	fields := strings.Fields(s[i+1:])
+	if len(fields) < 3 {
+		return 0, fmt.Errorf("short stat for %d", pid)
+	}
+	return strconv.Atoi(fields[2])
+}
+
+func readPIDFile(t *testing.T, path string) int {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read pid file: %v", err)
+	}
+	var pid int
+	if _, err := fmt.Sscanf(strings.TrimSpace(string(data)), "%d", &pid); err != nil || pid <= 0 {
+		t.Fatalf("bad pid file %q: %v", data, err)
+	}
+	return pid
+}
+
+func TestShutdownNoBusySpin(t *testing.T) {
+	script := `trap '' HUP TERM; echo READY; sleep 5`
+	ts := startTestServer(t, server.Config{
+		Backend:        server.ExecBackend{Argv: []string{"/bin/sh", "-c", script}},
+		TerminateGrace: 200 * time.Millisecond,
+		DrainTimeout:   300 * time.Millisecond,
+	})
+	c := dialRaw(t, ts.path)
+	c.handshake(24, 80, nil)
+	c.waitOutput("READY", 2*time.Second)
+
+	var before, after syscall.Rusage
+	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &before); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	if err := ts.stop(5 * time.Second); err != nil {
+		t.Fatalf("server stop: %v", err)
+	}
+	elapsed := time.Since(start)
+	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &after); err != nil {
+		t.Fatal(err)
+	}
+	cpu := cpuDelta(before, after)
+	if cpu > 150*time.Millisecond {
+		t.Fatalf("shutdown used %v CPU over %v; session shutdown loop likely busy-spinning", cpu, elapsed)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("shutdown took %v", elapsed)
+	}
+}
+
+func TestDrainTimeoutMasterCleanup(t *testing.T) {
+	dir := shortDir(t)
+	bgFile := filepath.Join(dir, "bg.pid")
+	script := fmt.Sprintf("( trap '' HUP; exec sleep 5 ) &\necho $! > %s\necho READY\ncat", bgFile)
+	ts := startTestServer(t, server.Config{
+		Backend:        server.ExecBackend{Argv: []string{"/bin/sh", "-c", script}},
+		DrainTimeout:   150 * time.Millisecond,
+		TerminateGrace: 100 * time.Millisecond,
+	})
+	c := dialRaw(t, ts.path)
+	c.handshake(24, 80, nil)
+	c.waitOutput("READY", 2*time.Second)
+	bgPID := readPIDFile(t, bgFile)
+	t.Cleanup(func() { _ = syscall.Kill(bgPID, syscall.SIGKILL) })
+
+	// Exercise both master ioctl paths (Resize and EOF) and then let the
+	// direct child exit while the background sleep keeps the slave open.
+	c.mustSend(protocol.MsgResize, protocol.EncodeResize(protocol.Resize{Rows: 40, Cols: 100}))
+	c.mustSend(protocol.MsgEOF, nil)
+	st := c.waitExit(2 * time.Second)
+	if st.ExitCode != 0 || st.Signal != 0 {
+		t.Fatalf("exit status = %+v, output=%q", st, c.output.String())
+	}
+	deadline := time.Now().Add(time.Second)
+	for countGoroutinesContaining("pumpMaster") > 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("pumpMaster goroutine leaked after drain-timeout master close")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestCanonicalEOFWithPartialLine(t *testing.T) {
+	ts := startTestServer(t, server.Config{
+		Backend: server.ExecBackend{Argv: []string{"/bin/cat"}},
+	})
+	c := dialRaw(t, ts.path)
+	c.handshake(24, 80, nil)
+	c.mustSend(protocol.MsgData, []byte("partial-without-newline"))
+	c.waitOutput("partial-without-newline", 2*time.Second)
+	c.mustSend(protocol.MsgEOF, nil)
+	st := c.waitExit(2 * time.Second)
+	if st.ExitCode != 0 || st.Signal != 0 {
+		t.Fatalf("cat did not exit cleanly after partial-line EOF: %+v output=%q", st, c.output.String())
+	}
+}
+
+func TestEOFWithVEOFDisabledDoesNotInjectByte(t *testing.T) {
+	script := `stty eof undef echoctl; echo READY; cat`
+	ts := startTestServer(t, server.Config{
+		Backend: server.ExecBackend{Argv: []string{"/bin/sh", "-c", script}},
+	})
+	c := dialRaw(t, ts.path)
+	c.handshake(24, 80, nil)
+	c.waitOutput("READY", 2*time.Second)
+	c.mustSend(protocol.MsgData, []byte("X"))
+	c.waitOutput("X", 2*time.Second)
+	c.mustSend(protocol.MsgEOF, nil)
+	time.Sleep(150 * time.Millisecond)
+	out := c.output.String()
+	if strings.Contains(out, "^D") || strings.Contains(out, "\x04") {
+		t.Fatalf("VEOF disabled but a ^D byte was injected: %q", out)
+	}
+	c.mustSend(protocol.MsgClose, nil)
+	c.waitExit(2 * time.Second)
+}
+
+func TestLiveSocketRefused(t *testing.T) {
+	ts := startTestServer(t, server.Config{
+		Backend: server.ExecBackend{Argv: []string{"/bin/sh", "-c", "exit 0"}},
+	})
+	before, err := os.Lstat(ts.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv2, err := server.NewServer(server.Config{
+		SocketPath: ts.path,
+		Backend:    server.ExecBackend{Argv: []string{"/bin/true"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := srv2.Listen(); err == nil {
+		t.Fatal("second daemon replaced a live socket")
+	}
+	after, err := os.Lstat(ts.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(before, after) {
+		t.Fatal("live socket inode changed after refused second Listen")
+	}
+	if perm := after.Mode().Perm(); perm != 0600 {
+		t.Fatalf("live socket mode changed to %04o", perm)
+	}
+	c := dialRaw(t, ts.path)
+	c.handshake(24, 80, nil)
+	c.waitExit(2 * time.Second)
+}
+
+func TestSocketDirectoryValidation(t *testing.T) {
+	dir := shortDir(t)
+	for i, tc := range []struct {
+		name    string
+		mode    os.FileMode
+		wantErr bool
+	}{
+		{"world writable", 0777, true},
+		{"group writable", 0770, true},
+		{"owner only", 0700, false},
+		{"not group/other writable", 0755, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sub := filepath.Join(dir, fmt.Sprintf("dir-%d", i))
+			if err := os.Mkdir(sub, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(sub, tc.mode); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(sub, 0700) })
+			path := filepath.Join(sub, "s")
+			srv, err := server.NewServer(server.Config{
+				SocketPath: path,
+				Backend:    server.ExecBackend{Argv: []string{"/bin/true"}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			lerr := srv.Listen()
+			if tc.wantErr {
+				if lerr == nil {
+					srv.Shutdown()
+					t.Fatal("Listen accepted insecure socket directory")
+				}
+				if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("socket created despite directory rejection: %v", err)
+				}
+				return
+			}
+			if lerr != nil {
+				t.Fatalf("Listen: %v", lerr)
+			}
+			srv.Shutdown()
+			_ = os.Remove(path)
+		})
+	}
+}
+
+func TestNonReadingClientWriteTimeout(t *testing.T) {
+	yesPath, err := exec.LookPath("yes")
+	if err != nil {
+		yesPath = ""
+		script := `while :; do printf '%0400d\n' 0; done`
+		// Use a shell script backend if yes is unavailable.
+		dir := shortDir(t)
+		yesPath = filepath.Join(dir, "spam.sh")
+		if werr := os.WriteFile(yesPath, []byte("#!/bin/sh\n"+script+"\n"), 0755); werr != nil {
+			t.Fatal(werr)
+		}
+	}
+	ts := startTestServer(t, server.Config{
+		Backend:        server.ExecBackend{Argv: []string{yesPath}},
+		MaxSessions:    1,
+		WriteTimeout:   150 * time.Millisecond,
+		TerminateGrace: 100 * time.Millisecond,
+		DrainTimeout:   100 * time.Millisecond,
+	})
+	c := dialRaw(t, ts.path)
+	c.mustSend(protocol.MsgHello, protocol.EncodeHello(protocol.Version))
+	f, err := c.next(2 * time.Second)
+	if err != nil || f.Type != protocol.MsgHelloAck {
+		t.Fatalf("HelloAck: frame=%v err=%v", f.Type, err)
+	}
+	req := protocol.StartRequest{Rows: 24, Cols: 80}
+	c.mustSend(protocol.MsgStart, req.Encode())
+	f, err = c.next(2 * time.Second)
+	if err != nil || f.Type != protocol.MsgStarted {
+		t.Fatalf("Started: frame=%v err=%v", f.Type, err)
+	}
+	// Stop reading from c. The server must time out writes, terminate the
+	// session and release the single session slot.
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		conn, derr := net.DialTimeout("unix", ts.path, 200*time.Millisecond)
+		if derr == nil {
+			fc := protocol.NewFramedConn(conn)
+			_ = conn.SetDeadline(time.Now().Add(500 * time.Millisecond))
+			_ = fc.WriteFrame(protocol.MsgHello, protocol.EncodeHello(protocol.Version))
+			hf, rerr := fc.ReadFrame()
+			_ = conn.Close()
+			if rerr == nil && hf.Type == protocol.MsgHelloAck {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("non-reading client blocked session loop; slot was never released")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestPostStartedProtocolErrors(t *testing.T) {
+	ts := startTestServer(t, server.Config{
+		Backend: server.ExecBackend{Argv: []string{"/bin/sh", "-c", "echo READY; cat"}},
+	})
+	hdr := func(length uint32, typ byte) []byte {
+		b := make([]byte, 5)
+		binary.BigEndian.PutUint32(b[:4], length)
+		b[4] = typ
+		return b
+	}
+	startSession := func() *testClient {
+		c := dialRaw(t, ts.path)
+		c.handshake(24, 80, nil)
+		c.waitOutput("READY", 2*time.Second)
+		return c
+	}
+
+	t.Run("oversized frame length", func(t *testing.T) {
+		c := startSession()
+		if _, err := c.conn.Write(hdr(protocol.MaxFramePayload+1, byte(protocol.MsgData))); err != nil {
+			t.Fatal(err)
+		}
+		em := c.readError(2 * time.Second)
+		if em.Code != protocol.ErrCodeProtocol {
+			t.Fatalf("error code = %v, want protocol", em.Code)
+		}
+		c.expectClosed(2 * time.Second)
+	})
+
+	t.Run("unknown message type", func(t *testing.T) {
+		c := startSession()
+		if _, err := c.conn.Write(hdr(0, 200)); err != nil {
+			t.Fatal(err)
+		}
+		em := c.readError(2 * time.Second)
+		if em.Code != protocol.ErrCodeProtocol {
+			t.Fatalf("error code = %v, want protocol", em.Code)
+		}
+		c.expectClosed(2 * time.Second)
+	})
+
+	t.Run("truncated frame after half-close write", func(t *testing.T) {
+		c := startSession()
+		raw := append(hdr(4, byte(protocol.MsgData)), 'a', 'b')
+		if _, err := c.conn.Write(raw); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.conn.CloseWrite(); err != nil {
+			t.Fatal(err)
+		}
+		em := c.readError(2 * time.Second)
+		if em.Code != protocol.ErrCodeProtocol {
+			t.Fatalf("error code = %v, want protocol", em.Code)
+		}
+		c.expectClosed(2 * time.Second)
+	})
+
+	t.Run("clean EOF is disconnect not protocol error", func(t *testing.T) {
+		c := startSession()
+		if err := c.conn.CloseWrite(); err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			if time.Now().After(deadline) {
+				t.Fatal("timeout waiting for server to close after clean EOF")
+			}
+			f, err := c.next(500 * time.Millisecond)
+			if err != nil {
+				var ne net.Error
+				if errors.As(err, &ne) && ne.Timeout() {
+					t.Fatalf("read timeout waiting for close; output=%q", c.output.String())
+				}
+				break
+			}
+			if f.Type == protocol.MsgError {
+				t.Fatalf("clean EOF got Error(%s): %s", c.serverErr.Code, c.serverErr.Text)
+			}
+		}
+	})
+
+	// Daemon still healthy after the cases above.
+	c := startSession()
+	c.mustSend(protocol.MsgClose, nil)
+	c.waitExit(2 * time.Second)
+}
+
+func TestChildExitStopsEscalation(t *testing.T) {
+	dir := shortDir(t)
+	bgFile := filepath.Join(dir, "bg.pid")
+	shellFile := filepath.Join(dir, "shell.pid")
+	script := fmt.Sprintf(`echo $$ > %s
+( trap '' HUP; exec sleep 5 ) &
+echo $! > %s
+trap 'exit 0' HUP
+echo READY
+while :; do sleep 0.05; done`, shellFile, bgFile)
+	ts := startTestServer(t, server.Config{
+		Backend:        server.ExecBackend{Argv: []string{"/bin/sh", "-c", script}},
+		TerminateGrace: 100 * time.Millisecond,
+		DrainTimeout:   300 * time.Millisecond,
+	})
+	c := dialRaw(t, ts.path)
+	c.handshake(24, 80, nil)
+	c.waitOutput("READY", 2*time.Second)
+	bgPID := readPIDFile(t, bgFile)
+	shellPID := readPIDFile(t, shellFile)
+	t.Cleanup(func() { _ = syscall.Kill(bgPID, syscall.SIGKILL) })
+	shellPgrp, err := procPgrp(shellPID)
+	if err != nil {
+		t.Fatalf("shell pgrp: %v", err)
+	}
+	bgPgrp, err := procPgrp(bgPID)
+	if err != nil {
+		t.Fatalf("background pgrp: %v", err)
+	}
+	if shellPgrp != bgPgrp {
+		t.Fatalf("test setup: background pgrp %d != shell pgrp %d", bgPgrp, shellPgrp)
+	}
+
+	c.mustSend(protocol.MsgClose, nil)
+	st := c.waitExit(2 * time.Second)
+	if st.ExitCode != 0 || st.Signal != 0 {
+		t.Fatalf("direct child exit status = %+v, output=%q", st, c.output.String())
+	}
+	// Wait past TerminateGrace to give an erroneous escalation timer time
+	// to signal the process group after the direct child was reaped.
+	time.Sleep(250 * time.Millisecond)
+	if err := syscall.Kill(bgPID, 0); err != nil {
+		t.Fatalf("background process in child pgrp was signaled after direct child exit: %v", err)
+	}
+}
+
+func TestShutdownDoesNotRemoveReplacedPath(t *testing.T) {
+	ts := startTestServer(t, server.Config{
+		Backend: server.ExecBackend{Argv: []string{"/bin/sh", "-c", "exit 0"}},
+	})
+	if err := os.Remove(ts.path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ts.path, []byte("replacement"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ts.stop(3 * time.Second); err != nil {
+		t.Fatalf("server stop: %v", err)
+	}
+	data, err := os.ReadFile(ts.path)
+	if err != nil {
+		t.Fatalf("replacement path was removed: %v", err)
+	}
+	if string(data) != "replacement" {
+		t.Fatalf("replacement file changed: %q", data)
+	}
+}
+
+func TestSocketDirectoryOwnership(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("running as root")
+	}
+	path := "/toolbox-p1a-socket-should-not-exist.sock"
+	srv, err := server.NewServer(server.Config{
+		SocketPath: path,
+		Backend:    server.ExecBackend{Argv: []string{"/bin/true"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = srv.Listen()
+	if err == nil {
+		srv.Shutdown()
+		t.Fatal("Listen accepted root-owned socket directory")
+	}
+	if !strings.Contains(err.Error(), "not owned by current user") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if _, statErr := os.Lstat(path); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("socket path was created despite validation failure: %v", statErr)
+	}
 }
 
 func TestSpawnExitAndTrailingOutput(t *testing.T) {

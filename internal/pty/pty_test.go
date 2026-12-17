@@ -16,34 +16,34 @@ func TestOpenWinsizeAndRawMode(t *testing.T) {
 	defer slave.Close()
 
 	want := pty.Winsize{Rows: 33, Cols: 101, XPixel: 800, YPixel: 600}
-	if err := pty.SetWinsize(master.Fd(), want); err != nil {
-		t.Fatalf("SetWinsize: %v", err)
+	if err := pty.SetWinsizeFile(master, want); err != nil {
+		t.Fatalf("SetWinsizeFile: %v", err)
 	}
-	got, err := pty.GetWinsize(slave.Fd())
+	got, err := pty.GetWinsizeFile(slave)
 	if err != nil {
-		t.Fatalf("GetWinsize: %v", err)
+		t.Fatalf("GetWinsizeFile: %v", err)
 	}
 	if got != want {
 		t.Fatalf("winsize = %+v, want %+v", got, want)
 	}
 
-	if !pty.IsTerminal(slave.Fd()) {
+	if !pty.IsTerminalFile(slave) {
 		t.Fatal("slave is not reported as a terminal")
 	}
-	orig, err := pty.GetTermios(slave.Fd())
+	orig, err := pty.GetTermiosFile(slave)
 	if err != nil {
-		t.Fatalf("GetTermios: %v", err)
+		t.Fatalf("GetTermiosFile: %v", err)
 	}
 	if orig.Lflag&syscall.ICANON == 0 || orig.Lflag&syscall.ECHO == 0 {
 		t.Fatalf("fresh PTY is not canonical/echo: Lflag=%#x", orig.Lflag)
 	}
-	saved, err := pty.MakeRaw(slave.Fd())
+	saved, err := pty.MakeRawFile(slave)
 	if err != nil {
-		t.Fatalf("MakeRaw: %v", err)
+		t.Fatalf("MakeRawFile: %v", err)
 	}
-	raw, err := pty.GetTermios(slave.Fd())
+	raw, err := pty.GetTermiosFile(slave)
 	if err != nil {
-		t.Fatalf("GetTermios raw: %v", err)
+		t.Fatalf("GetTermiosFile raw: %v", err)
 	}
 	if raw.Lflag&(syscall.ICANON|syscall.ECHO|syscall.ISIG|syscall.IEXTEN) != 0 {
 		t.Fatalf("raw mode left flags set: %#x", raw.Lflag)
@@ -57,12 +57,12 @@ func TestOpenWinsizeAndRawMode(t *testing.T) {
 	if raw.Cc[syscall.VMIN] != 1 || raw.Cc[syscall.VTIME] != 0 {
 		t.Fatalf("raw mode cc VMIN=%d VTIME=%d", raw.Cc[syscall.VMIN], raw.Cc[syscall.VTIME])
 	}
-	if err := pty.SetTermios(slave.Fd(), saved); err != nil {
+	if err := pty.SetTermiosFile(slave, saved); err != nil {
 		t.Fatalf("restore: %v", err)
 	}
-	restored, err := pty.GetTermios(slave.Fd())
+	restored, err := pty.GetTermiosFile(slave)
 	if err != nil {
-		t.Fatalf("GetTermios restored: %v", err)
+		t.Fatalf("GetTermiosFile restored: %v", err)
 	}
 	if restored.Lflag != orig.Lflag || restored.Iflag != orig.Iflag || restored.Oflag != orig.Oflag || restored.Cflag != orig.Cflag {
 		t.Fatalf("termios not restored: got %+v want %+v", restored, orig)

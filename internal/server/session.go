@@ -2,10 +2,12 @@ package server
 
 import (
 	"errors"
+	"io"
 	"net"
 	"os"
 	"os/exec"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -41,6 +43,15 @@ func (s *session) requestShutdown() {
 	})
 }
 
+// writeFrame writes one frame with the configured write timeout so a client
+// that stops reading cannot block the session loop forever.
+func (s *session) writeFrame(typ protocol.MessageType, payload []byte) error {
+	if timeout := s.srv.cfg.WriteTimeout; timeout > 0 {
+		_ = s.conn.SetWriteDeadline(time.Now().Add(timeout))
+	}
+	return s.fc.WriteFrame(typ, payload)
+}
+
 func (s *session) run() {
 	defer s.conn.Close()
 	defer s.master.Close()
@@ -49,10 +60,19 @@ func (s *session) run() {
 
 	dataCh := make(chan []byte)
 	readDone := make(chan error, 1)
-	go s.pumpMaster(dataCh, readDone, done)
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		s.pumpMaster(dataCh, readDone, done)
+	}()
 
+	var reaped atomic.Bool
 	waitCh := make(chan error, 1)
-	go func() { waitCh <- s.cmd.Wait() }()
+	go func() {
+		err := s.cmd.Wait()
+		reaped.Store(true)
+		waitCh <- err
+	}()
 
 	clientMsgs := make(chan protocol.Frame)
 	clientErrs := make(chan error, 1)
@@ -65,18 +85,20 @@ func (s *session) run() {
 	var (
 		exitStatus   *protocol.ExitStatus
 		readClosed   bool
-		drainExpired bool
+		forcedClose  bool
 		clientGone   bool
 		inputEOF     bool
 		terminating  bool
 		termStage    int
 		termTimer    <-chan time.Time
 		drainTimer   <-chan time.Time
+		cleanupTimer <-chan time.Time
 		readDoneCh   = readDone
+		shutdownCh   = s.shutdownCh
 	)
 
 	killGroup := func(sig syscall.Signal) {
-		if s.cmd.Process == nil {
+		if reaped.Load() || s.cmd.Process == nil {
 			return
 		}
 		if err := syscall.Kill(-s.cmd.Process.Pid, sig); err != nil && !errors.Is(err, syscall.ESRCH) {
@@ -84,18 +106,35 @@ func (s *session) run() {
 		}
 	}
 	initiateTerminate := func(reason string) {
-		if terminating || s.cmd.Process == nil {
+		if terminating {
 			return
 		}
 		terminating = true
+		if reaped.Load() || s.cmd.Process == nil {
+			return
+		}
 		termStage = 1
 		logger.Printf("terminating session pid %d: %s", s.cmd.Process.Pid, reason)
 		killGroup(syscall.SIGHUP)
 		termTimer = time.After(grace)
 	}
+	handleExit := func(err error) {
+		if exitStatus != nil {
+			return
+		}
+		st := waitStatus(s.cmd, err)
+		exitStatus = &st
+		// The direct child has been reaped. Do not keep escalation timers
+		// armed: signaling the process group after Wait risks PID reuse and
+		// can kill background processes left in the group.
+		termTimer = nil
+		if !readClosed {
+			drainTimer = time.After(drainTimeout)
+		}
+	}
 	failProtocol := func(msg string) {
 		if !clientGone {
-			_ = s.fc.WriteError(protocol.ErrCodeProtocol, msg)
+			_ = s.writeFrame(protocol.MsgError, protocol.EncodeError(protocol.ErrCodeProtocol, msg))
 			clientGone = true
 		}
 		_ = s.conn.Close()
@@ -103,11 +142,12 @@ func (s *session) run() {
 	}
 
 	for {
-		if exitStatus != nil && (readClosed || drainExpired) {
+		if exitStatus != nil && readClosed {
 			break
 		}
 		select {
-		case <-s.shutdownCh:
+		case <-shutdownCh:
+			shutdownCh = nil
 			if !clientGone {
 				clientGone = true
 			}
@@ -115,16 +155,18 @@ func (s *session) run() {
 
 		case data := <-dataCh:
 			if !clientGone {
-				if err := s.fc.WriteFrame(protocol.MsgData, data); err != nil {
+				if err := s.writeFrame(protocol.MsgData, data); err != nil {
 					clientGone = true
 					_ = s.conn.Close()
 					initiateTerminate("client write failed")
 				}
 			}
 
-		case <-readDoneCh:
+		case err := <-readDoneCh:
+			_ = err
 			readClosed = true
 			readDoneCh = nil
+			cleanupTimer = nil
 
 		case frame := <-clientMsgs:
 			if clientGone {
@@ -160,7 +202,7 @@ func (s *session) run() {
 					continue
 				}
 				ws := pty.Winsize{Rows: r.Rows, Cols: r.Cols, XPixel: r.XPixel, YPixel: r.YPixel}
-				if err := pty.SetWinsize(s.master.Fd(), ws); err != nil {
+				if err := pty.SetWinsizeFile(s.master, ws); err != nil {
 					logger.Printf("resize pty: %v", err)
 				}
 			case protocol.MsgSignal:
@@ -180,25 +222,59 @@ func (s *session) run() {
 				failProtocol("unexpected message " + frame.Type.String())
 			}
 
-		case <-clientErrs:
-			if !clientGone {
+		case err := <-clientErrs:
+			if clientGone {
+				continue
+			}
+			switch {
+			case errors.Is(err, io.EOF):
+				// Clean end-of-stream at a frame boundary: client disconnected.
 				clientGone = true
 				initiateTerminate("client disconnected")
+			case protocol.IsInvalid(err) || errors.Is(err, io.ErrUnexpectedEOF):
+				// Malformed, oversized, unknown or truncated frame while the
+				// read side of the stream is still open (or half-closed).
+				failProtocol(err.Error())
+			default:
+				clientGone = true
+				initiateTerminate("client read error")
 			}
 
 		case err := <-waitCh:
-			st := waitStatus(s.cmd, err)
-			exitStatus = &st
-			if !readClosed {
-				drainTimer = time.After(drainTimeout)
-			}
+			waitCh = nil
+			handleExit(err)
 
 		case <-drainTimer:
-			drainExpired = true
 			drainTimer = nil
+			// The direct child exited but something still holds the PTY
+			// slave open. Close the pollable master; this wakes the reader
+			// goroutine so it exits and releases the fd.
 			_ = s.master.Close()
+			cleanupTimer = time.After(2 * time.Second)
+
+		case <-cleanupTimer:
+			cleanupTimer = nil
+			logger.Printf("pty reader did not stop after master close")
+			forcedClose = true
+			readClosed = true
+			readDoneCh = nil
 
 		case <-termTimer:
+			// If the child already exited, handle that instead of signaling
+			// a possibly reused process group.
+			if waitCh != nil {
+				select {
+				case err := <-waitCh:
+					waitCh = nil
+					handleExit(err)
+					continue
+				default:
+				}
+			}
+			if reaped.Load() {
+				termTimer = nil
+				continue
+			}
 			switch termStage {
 			case 1:
 				termStage = 2
@@ -212,8 +288,11 @@ func (s *session) run() {
 		}
 	}
 
+	if !forcedClose {
+		<-readerDone
+	}
 	if !clientGone {
-		_ = s.fc.WriteFrame(protocol.MsgExit, protocol.EncodeExit(*exitStatus))
+		_ = s.writeFrame(protocol.MsgExit, protocol.EncodeExit(*exitStatus))
 	}
 	_ = s.conn.Close()
 }
@@ -253,23 +332,32 @@ func (s *session) pumpClient(msgs chan<- protocol.Frame, errCh chan<- error, don
 	}
 }
 
-// injectVEOF translates a client EOF half-close into the PTY's logical
-// end-of-file character when the line discipline is in canonical mode. In
-// non-canonical mode (for example a shell's own line reader) there is no
-// kernel EOF character, so only the relay input is closed.
-func (s *session) injectVEOF() {
-	t, err := pty.GetTermios(s.master.Fd())
-	if err != nil {
-		return
-	}
+// veofSequence returns the bytes to inject for a client EOF half-close on a
+// canonical PTY. Two VEOF characters are needed when a partial line is
+// pending: the first makes the partial line available to the reader, the
+// second signals end-of-file. If VEOF is disabled (_POSIX_VDISABLE == 0), no
+// bytes are injected; the relay input is still closed.
+func veofSequence(t syscall.Termios) []byte {
 	if t.Lflag&syscall.ICANON == 0 {
-		return
+		return nil
 	}
 	c := byte(t.Cc[syscall.VEOF])
 	if c == 0 {
-		c = 4
+		return nil
 	}
-	if _, err := s.master.Write([]byte{c}); err != nil && !errors.Is(err, syscall.EIO) {
+	return []byte{c, c}
+}
+
+func (s *session) injectVEOF() {
+	t, err := pty.GetTermiosFile(s.master)
+	if err != nil {
+		return
+	}
+	seq := veofSequence(t)
+	if len(seq) == 0 {
+		return
+	}
+	if _, err := s.master.Write(seq); err != nil && !errors.Is(err, syscall.EIO) {
 		s.srv.logger.Printf("inject VEOF: %v", err)
 	}
 }

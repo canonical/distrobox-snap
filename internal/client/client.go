@@ -33,7 +33,9 @@ type Config struct {
 
 // Run connects to toolboxd, runs one session, and returns the exit code that
 // should be propagated to the caller. It restores the local terminal on all
-// return paths, including errors and signals.
+// return paths, including errors and fatal signals. Fatal signals (SIGTERM,
+// SIGHUP) close the connection, restore the terminal and terminate the process
+// immediately with 128+signal, even if stdout or protocol writes are stalled.
 func Run(ctx context.Context, cfg Config) (code int, err error) {
 	if cfg.SocketPath == "" {
 		return 1, errors.New("socket path is required")
@@ -73,6 +75,8 @@ func Run(ctx context.Context, cfg Config) (code int, err error) {
 		return 1, errors.New("unexpected non-unix connection")
 	}
 	fc := protocol.NewFramedConn(unixConn)
+	var closeOnce sync.Once
+	closeConn := func() { closeOnce.Do(func() { _ = conn.Close() }) }
 	defer conn.Close()
 
 	// Handshake.
@@ -105,8 +109,8 @@ func Run(ctx context.Context, cfg Config) (code int, err error) {
 	}
 
 	ws := cfg.DefaultWinsize
-	if pty.IsTerminal(cfg.Stdin.Fd()) {
-		if got, err := pty.GetWinsize(cfg.Stdin.Fd()); err == nil {
+	if pty.IsTerminalFile(cfg.Stdin) {
+		if got, err := pty.GetWinsizeFile(cfg.Stdin); err == nil {
 			ws = got
 		}
 	}
@@ -141,18 +145,33 @@ func Run(ctx context.Context, cfg Config) (code int, err error) {
 		return 1, err
 	}
 
-	// Raw mode after the handshake succeeded so connection errors do not
-	// perturb the terminal.
+	// Install signal handling before MakeRaw. Defers below are ordered so the
+	// terminal is restored before signal handlers are stopped: restore is
+	// registered after signal.Stop, and runs before it (LIFO).
+	sigCh := make(chan os.Signal, 16)
+	winchCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGQUIT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGTSTP)
+	signal.Notify(winchCh, syscall.SIGWINCH)
+	defer signal.Stop(sigCh)
+	defer signal.Stop(winchCh)
+
 	var (
+		termMu      sync.Mutex
 		rawOriginal syscall.Termios
 		rawActive   bool
+		restoreErr  error
 	)
 	restoreTerminal := func() error {
+		termMu.Lock()
+		defer termMu.Unlock()
 		if !rawActive {
-			return nil
+			return restoreErr
 		}
 		rawActive = false
-		return pty.SetTermios(cfg.Stdin.Fd(), rawOriginal)
+		if rerr := pty.SetTermiosFile(cfg.Stdin, rawOriginal); rerr != nil {
+			restoreErr = rerr
+		}
+		return restoreErr
 	}
 	defer func() {
 		if rerr := restoreTerminal(); rerr != nil && err == nil {
@@ -162,33 +181,28 @@ func Run(ctx context.Context, cfg Config) (code int, err error) {
 			}
 		}
 	}()
-	if pty.IsTerminal(cfg.Stdin.Fd()) {
-		orig, rerr := pty.MakeRaw(cfg.Stdin.Fd())
+	if pty.IsTerminalFile(cfg.Stdin) {
+		orig, rerr := pty.MakeRawFile(cfg.Stdin)
 		if rerr != nil {
 			return 1, fmt.Errorf("set raw mode: %w", rerr)
 		}
+		termMu.Lock()
 		rawOriginal = orig
 		rawActive = true
+		termMu.Unlock()
 	}
 
 	var (
-		fatalSig  atomic.Int32
-		canceled  atomic.Bool
-		done      = make(chan struct{})
-		closeOnce sync.Once
-		closeConn = func() { closeOnce.Do(func() { _ = conn.Close() }) }
-		sigCh     = make(chan os.Signal, 16)
-		winchCh   = make(chan os.Signal, 1)
+		fatalSig      atomic.Int32
+		canceled      atomic.Bool
+		done          = make(chan struct{})
+		closeDoneOnce sync.Once
+		closeDone     = func() { closeDoneOnce.Do(func() { close(done) }) }
 	)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGQUIT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGTSTP)
-	signal.Notify(winchCh, syscall.SIGWINCH)
-	defer signal.Stop(sigCh)
-	defer signal.Stop(winchCh)
-	defer close(done)
-
-	// Context cancellation closes the connection so the read loop exits.
+	ctxDone := make(chan struct{})
 	if ctx != nil {
 		go func() {
+			defer close(ctxDone)
 			select {
 			case <-ctx.Done():
 				canceled.Store(true)
@@ -196,13 +210,15 @@ func Run(ctx context.Context, cfg Config) (code int, err error) {
 			case <-done:
 			}
 		}()
+	} else {
+		close(ctxDone)
 	}
 
 	sendResize := func() {
-		if !pty.IsTerminal(cfg.Stdin.Fd()) {
+		if !pty.IsTerminalFile(cfg.Stdin) {
 			return
 		}
-		got, gerr := pty.GetWinsize(cfg.Stdin.Fd())
+		got, gerr := pty.GetWinsizeFile(cfg.Stdin)
 		if gerr != nil {
 			return
 		}
@@ -216,21 +232,29 @@ func Run(ctx context.Context, cfg Config) (code int, err error) {
 		_ = fc.WriteFrame(protocol.MsgResize, protocol.EncodeResize(r))
 	}
 
-	// Signal handling goroutine.
+	signalDone := make(chan struct{})
 	go func() {
+		defer close(signalDone)
 		for {
 			select {
 			case sig := <-sigCh:
+				if sig == syscall.SIGTSTP {
+					// SIGTSTP/SIGCONT job-control suspension is unsupported:
+					// do not forward it. Ignoring it keeps the client running
+					// with the terminal raw instead of wedging the session.
+					continue
+				}
 				psig, ok := protocolSignal(sig)
 				if !ok {
 					continue
 				}
-				_ = fc.WriteFrame(protocol.MsgSignal, protocol.EncodeSignal(psig))
 				if sig == syscall.SIGTERM || sig == syscall.SIGHUP {
 					fatalSig.Store(int32(psig))
 					closeConn()
-					return
+					_ = restoreTerminal()
+					os.Exit(128 + int(psig))
 				}
+				_ = fc.WriteFrame(protocol.MsgSignal, protocol.EncodeSignal(psig))
 			case <-winchCh:
 				sendResize()
 			case <-done:
@@ -239,24 +263,43 @@ func Run(ctx context.Context, cfg Config) (code int, err error) {
 		}
 	}()
 
-	// Stdin pump goroutine.
+	stopStdin := make(chan struct{})
+	stdinDone := make(chan struct{})
 	go func() {
+		defer close(stdinDone)
 		buf := make([]byte, protocol.MaxDataPayload)
 		for {
-			n, rerr := cfg.Stdin.Read(buf)
+			n, rerr := readStdinCancelable(cfg.Stdin, buf, stopStdin)
 			if n > 0 {
 				if werr := fc.WriteFrame(protocol.MsgData, buf[:n]); werr != nil {
 					return
 				}
 			}
 			if rerr != nil {
+				if errors.Is(rerr, errStdinCanceled) {
+					return
+				}
 				// Any stdin termination (EOF, closed pipe, hung-up tty)
 				// is a half-close of the input stream. Output continues
 				// until the server reports Exit.
 				_ = fc.WriteFrame(protocol.MsgEOF, nil)
 				return
 			}
+			if n == 0 {
+				_ = fc.WriteFrame(protocol.MsgEOF, nil)
+				return
+			}
 		}
+	}()
+
+	// Stop pumps and close the connection before the terminal is restored.
+	defer func() {
+		closeDone()
+		closeConn()
+		close(stopStdin)
+		<-stdinDone
+		<-signalDone
+		<-ctxDone
 	}()
 
 	var exitStatus *protocol.ExitStatus
@@ -320,8 +363,6 @@ func protocolSignal(sig os.Signal) (uint8, bool) {
 		return protocol.SigQuit, true
 	case syscall.SIGTERM:
 		return protocol.SigTerm, true
-	case syscall.SIGTSTP:
-		return protocol.SigTstp, true
 	default:
 		return 0, false
 	}

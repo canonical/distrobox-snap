@@ -1,6 +1,11 @@
 // Package pty provides minimal Linux PTY and terminal helpers using only
 // the standard library. It is used by the server to allocate a PTY and by
 // the client to put the local terminal in raw mode.
+//
+// All ioctls on *os.File values go through SyscallConn().Control instead of
+// File.Fd(). Calling Fd() switches a pollable file (including a PTY master)
+// into blocking mode, after which Close cannot interrupt a blocked Read. Keeping
+// the file pollable lets Close wake readers and release the descriptor cleanly.
 package pty
 
 import (
@@ -26,6 +31,22 @@ func ioctl(fd uintptr, req uintptr, arg unsafe.Pointer) error {
 	return nil
 }
 
+// controlFile runs fn with the underlying file descriptor without switching
+// the file to blocking mode.
+func controlFile(f *os.File, fn func(fd uintptr) error) error {
+	raw, err := f.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var fnErr error
+	if err := raw.Control(func(fd uintptr) {
+		fnErr = fn(fd)
+	}); err != nil {
+		return err
+	}
+	return fnErr
+}
+
 // Open allocates a PTY pair and returns the master and slave files.
 func Open() (master, slave *os.File, err error) {
 	master, err = os.OpenFile("/dev/ptmx", os.O_RDWR|syscall.O_NOCTTY|syscall.O_CLOEXEC, 0)
@@ -40,11 +61,15 @@ func Open() (master, slave *os.File, err error) {
 		return nil, nil, e
 	}
 	var unlock int32
-	if err := ioctl(master.Fd(), syscall.TIOCSPTLCK, unsafe.Pointer(&unlock)); err != nil {
+	if err := controlFile(master, func(fd uintptr) error {
+		return ioctl(fd, syscall.TIOCSPTLCK, unsafe.Pointer(&unlock))
+	}); err != nil {
 		return cleanup(fmt.Errorf("unlockpt: %w", err))
 	}
 	var ptn uint32
-	if err := ioctl(master.Fd(), syscall.TIOCGPTN, unsafe.Pointer(&ptn)); err != nil {
+	if err := controlFile(master, func(fd uintptr) error {
+		return ioctl(fd, syscall.TIOCGPTN, unsafe.Pointer(&ptn))
+	}); err != nil {
 		return cleanup(fmt.Errorf("get pt number: %w", err))
 	}
 	slavePath := fmt.Sprintf("/dev/pts/%d", ptn)
@@ -55,61 +80,74 @@ func Open() (master, slave *os.File, err error) {
 	return master, slave, nil
 }
 
-// SetWinsize sets terminal geometry on fd.
-func SetWinsize(fd uintptr, ws Winsize) error {
+// SetWinsizeFile sets terminal geometry on f without switching it to blocking
+// mode.
+func SetWinsizeFile(f *os.File, ws Winsize) error {
 	w := struct {
 		Rows   uint16
 		Cols   uint16
 		XPixel uint16
 		YPixel uint16
 	}{ws.Rows, ws.Cols, ws.XPixel, ws.YPixel}
-	if err := ioctl(fd, syscall.TIOCSWINSZ, unsafe.Pointer(&w)); err != nil {
+	err := controlFile(f, func(fd uintptr) error {
+		return ioctl(fd, syscall.TIOCSWINSZ, unsafe.Pointer(&w))
+	})
+	if err != nil {
 		return fmt.Errorf("TIOCSWINSZ: %w", err)
 	}
 	return nil
 }
 
-// GetWinsize reads terminal geometry from fd.
-func GetWinsize(fd uintptr) (Winsize, error) {
+// GetWinsizeFile reads terminal geometry from f.
+func GetWinsizeFile(f *os.File) (Winsize, error) {
 	var w struct {
 		Rows   uint16
 		Cols   uint16
 		XPixel uint16
 		YPixel uint16
 	}
-	if err := ioctl(fd, syscall.TIOCGWINSZ, unsafe.Pointer(&w)); err != nil {
+	err := controlFile(f, func(fd uintptr) error {
+		return ioctl(fd, syscall.TIOCGWINSZ, unsafe.Pointer(&w))
+	})
+	if err != nil {
 		return Winsize{}, fmt.Errorf("TIOCGWINSZ: %w", err)
 	}
 	return Winsize{Rows: w.Rows, Cols: w.Cols, XPixel: w.XPixel, YPixel: w.YPixel}, nil
 }
 
-// GetTermios reads terminal attributes from fd.
-func GetTermios(fd uintptr) (syscall.Termios, error) {
+// GetTermiosFile reads terminal attributes from f.
+func GetTermiosFile(f *os.File) (syscall.Termios, error) {
 	var t syscall.Termios
-	if err := ioctl(fd, syscall.TCGETS, unsafe.Pointer(&t)); err != nil {
+	err := controlFile(f, func(fd uintptr) error {
+		return ioctl(fd, syscall.TCGETS, unsafe.Pointer(&t))
+	})
+	if err != nil {
 		return syscall.Termios{}, fmt.Errorf("TCGETS: %w", err)
 	}
 	return t, nil
 }
 
-// SetTermios writes terminal attributes to fd.
-func SetTermios(fd uintptr, t syscall.Termios) error {
-	if err := ioctl(fd, syscall.TCSETS, unsafe.Pointer(&t)); err != nil {
+// SetTermiosFile writes terminal attributes to f.
+func SetTermiosFile(f *os.File, t syscall.Termios) error {
+	err := controlFile(f, func(fd uintptr) error {
+		return ioctl(fd, syscall.TCSETS, unsafe.Pointer(&t))
+	})
+	if err != nil {
 		return fmt.Errorf("TCSETS: %w", err)
 	}
 	return nil
 }
 
-// IsTerminal reports whether fd refers to a terminal.
-func IsTerminal(fd uintptr) bool {
-	_, err := GetTermios(fd)
+// IsTerminalFile reports whether f refers to a terminal.
+func IsTerminalFile(f *os.File) bool {
+	_, err := GetTermiosFile(f)
 	return err == nil
 }
 
-// MakeRaw puts fd in raw mode (cfmakeraw semantics) and returns the previous
-// attributes so the caller can restore them.
-func MakeRaw(fd uintptr) (syscall.Termios, error) {
-	orig, err := GetTermios(fd)
+// MakeRawFile puts f in raw mode (cfmakeraw semantics) and returns the
+// previous attributes so the caller can restore them.
+func MakeRawFile(f *os.File) (syscall.Termios, error) {
+	orig, err := GetTermiosFile(f)
 	if err != nil {
 		return syscall.Termios{}, err
 	}
@@ -121,7 +159,7 @@ func MakeRaw(fd uintptr) (syscall.Termios, error) {
 	t.Cflag |= syscall.CS8
 	t.Cc[syscall.VMIN] = 1
 	t.Cc[syscall.VTIME] = 0
-	if err := SetTermios(fd, t); err != nil {
+	if err := SetTermiosFile(f, t); err != nil {
 		return syscall.Termios{}, err
 	}
 	return orig, nil

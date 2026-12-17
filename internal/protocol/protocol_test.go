@@ -169,6 +169,35 @@ func TestStartRoundTripAndValidation(t *testing.T) {
 	}
 }
 
+func TestFilterClientEnvCap(t *testing.T) {
+	var environ []string
+	environ = append(environ, "TERM=xterm-256color", "COLORTERM=truecolor", "LANG=C.UTF-8")
+	for i := 0; i < 40; i++ {
+		environ = append(environ, "LC_VAR_"+string(rune('A'+i%26))+string(rune('0'+i/26))+"=v")
+	}
+	got := protocol.FilterClientEnv(environ)
+	if len(got) != protocol.MaxEnvVars {
+		t.Fatalf("FilterClientEnv returned %d entries, want cap %d", len(got), protocol.MaxEnvVars)
+	}
+	if _, err := protocol.ParseStart((protocol.StartRequest{Rows: 24, Cols: 80, Env: got}).Encode()); err != nil {
+		t.Fatalf("capped env not accepted by ParseStart: %v", err)
+	}
+	seen := make(map[string]string, len(got))
+	prev := ""
+	for _, e := range got {
+		if prev > e.Key {
+			t.Fatalf("env not sorted: %q after %q", e.Key, prev)
+		}
+		prev = e.Key
+		seen[e.Key] = e.Value
+	}
+	for _, core := range []string{"TERM", "COLORTERM", "LANG"} {
+		if _, ok := seen[core]; !ok {
+			t.Errorf("core variable %s was dropped", core)
+		}
+	}
+}
+
 func TestFilterClientEnv(t *testing.T) {
 	environ := []string{
 		"TERM=first",
@@ -261,7 +290,7 @@ func TestDataEOFClose(t *testing.T) {
 }
 
 func TestSignal(t *testing.T) {
-	for _, sig := range []uint8{protocol.SigHup, protocol.SigInt, protocol.SigQuit, protocol.SigTerm, protocol.SigTstp} {
+	for _, sig := range []uint8{protocol.SigHup, protocol.SigInt, protocol.SigQuit, protocol.SigTerm} {
 		got, err := protocol.ParseSignal(protocol.EncodeSignal(sig))
 		if err != nil || got != sig {
 			t.Fatalf("ParseSignal(%d) = %d, %v", sig, got, err)
@@ -270,7 +299,7 @@ func TestSignal(t *testing.T) {
 			t.Fatalf("ValidSignal(%d) = false", sig)
 		}
 	}
-	for _, p := range [][]byte{nil, {1, 2}, {0}, {9}, {14}, {255}} {
+	for _, p := range [][]byte{nil, {1, 2}, {0}, {9}, {14}, {20}, {255}} {
 		if _, err := protocol.ParseSignal(p); !errors.Is(err, protocol.ErrInvalidMessage) {
 			t.Fatalf("ParseSignal(%v) error = %v", p, err)
 		}

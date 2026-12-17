@@ -13,7 +13,9 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -44,6 +46,8 @@ type Config struct {
 	HandshakeTimeout time.Duration
 	// DrainTimeout bounds output draining after the child exits. Default 2s.
 	DrainTimeout time.Duration
+	// WriteTimeout bounds each frame write to a client. Default 5s.
+	WriteTimeout time.Duration
 	// TerminateGrace is the delay between SIGHUP, SIGTERM and SIGKILL when
 	// ending a session. Default 1s.
 	TerminateGrace time.Duration
@@ -104,6 +108,9 @@ func NewServer(cfg Config) (*Server, error) {
 	if cfg.DrainTimeout <= 0 {
 		cfg.DrainTimeout = 2 * time.Second
 	}
+	if cfg.WriteTimeout <= 0 {
+		cfg.WriteTimeout = 5 * time.Second
+	}
 	if cfg.TerminateGrace <= 0 {
 		cfg.TerminateGrace = time.Second
 	}
@@ -134,9 +141,11 @@ func (s *Server) Container() string {
 	return s.cfg.Container
 }
 
-// Listen creates the Unix socket with mode 0600. It removes a stale socket
-// owned by the current user, but refuses to replace a non-socket file or a
-// socket owned by someone else.
+// Listen creates the Unix socket with mode 0600. The parent directory must be
+// owned by the current user and not group/world writable. It replaces a stale
+// socket owned by the current user, but refuses to replace a non-socket file,
+// a socket owned by someone else, or a live socket answered by a running
+// daemon.
 func (s *Server) Listen() error {
 	s.socketMu.Lock()
 	defer s.socketMu.Unlock()
@@ -285,6 +294,11 @@ func (s *Server) isShuttingDown() bool {
 	}
 }
 
+const (
+	maxUnixSocketPath  = 107
+	socketProbeTimeout = 250 * time.Millisecond
+)
+
 func (s *Server) removeSocket() {
 	path := s.cfg.SocketPath
 	fi, err := os.Lstat(path)
@@ -292,7 +306,7 @@ func (s *Server) removeSocket() {
 		return
 	}
 	st, ok := fi.Sys().(*syscall.Stat_t)
-	if !ok {
+	if !ok || fi.Mode()&os.ModeSocket == 0 || int(st.Uid) != os.Getuid() {
 		return
 	}
 	s.mu.Lock()
@@ -306,27 +320,96 @@ func (s *Server) removeSocket() {
 	_ = os.Remove(path)
 }
 
-func listenUnixSocket(path string) (*net.UnixListener, uint64, uint64, error) {
-	if len(path) > 107 {
-		return nil, 0, 0, fmt.Errorf("server: socket path too long (%d bytes, max 107)", len(path))
+func validateSocketDirectory(path string) error {
+	dir := filepath.Dir(path)
+	fi, err := os.Stat(dir)
+	if err != nil {
+		return fmt.Errorf("server: socket directory %s: %w", dir, err)
 	}
-	if fi, err := os.Lstat(path); err == nil {
-		if fi.Mode()&os.ModeSocket == 0 {
-			return nil, 0, 0, fmt.Errorf("server: %q exists and is not a socket", path)
-		}
-		st, ok := fi.Sys().(*syscall.Stat_t)
-		if !ok || int(st.Uid) != os.Getuid() {
-			return nil, 0, 0, fmt.Errorf("server: stale socket %q is not owned by current user", path)
-		}
-		if err := os.Remove(path); err != nil {
-			return nil, 0, 0, fmt.Errorf("server: remove stale socket: %w", err)
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, 0, 0, fmt.Errorf("server: stat socket path: %w", err)
+	if !fi.IsDir() {
+		return fmt.Errorf("server: socket directory %s is not a directory", dir)
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return fmt.Errorf("server: cannot stat socket directory %s", dir)
+	}
+	if int(st.Uid) != os.Getuid() {
+		return fmt.Errorf("server: socket directory %s is not owned by current user", dir)
+	}
+	if perm := fi.Mode().Perm(); perm&0022 != 0 {
+		return fmt.Errorf("server: socket directory %s is writable by group or others (mode %04o)", dir, perm)
+	}
+	return nil
+}
+
+// prepareExistingSocket checks an existing path before binding. A live socket
+// answering a short DialTimeout is refused; only an owned, refused (stale)
+// socket is removed.
+func prepareExistingSocket(path string) error {
+	fi, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("server: stat socket path: %w", err)
+	}
+	if fi.Mode()&os.ModeSocket == 0 {
+		return fmt.Errorf("server: %q exists and is not a socket", path)
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok || int(st.Uid) != os.Getuid() {
+		return fmt.Errorf("server: stale socket %q is not owned by current user", path)
+	}
+	conn, derr := net.DialTimeout("unix", path, socketProbeTimeout)
+	if derr == nil {
+		_ = conn.Close()
+		return fmt.Errorf("server: socket %s is live (another daemon is listening)", path)
+	}
+	var ne net.Error
+	if errors.As(derr, &ne) && ne.Timeout() {
+		return fmt.Errorf("server: probing socket %s timed out; refusing to replace", path)
+	}
+	if errors.Is(derr, syscall.ENOENT) {
+		return nil
+	}
+	if !errors.Is(derr, syscall.ECONNREFUSED) {
+		return fmt.Errorf("server: probing socket %s: %w", path, derr)
+	}
+	// Re-check identity before unlinking to narrow the stale-socket race.
+	fi2, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("server: restat socket path: %w", err)
+	}
+	st2, ok := fi2.Sys().(*syscall.Stat_t)
+	if !ok || fi2.Mode()&os.ModeSocket == 0 || int(st2.Uid) != os.Getuid() || !os.SameFile(fi, fi2) {
+		return fmt.Errorf("server: socket %s changed while checking staleness; refusing to replace", path)
+	}
+	if err := os.Remove(path); err != nil {
+		return fmt.Errorf("server: remove stale socket: %w", err)
+	}
+	return nil
+}
+
+func listenUnixSocket(path string) (*net.UnixListener, uint64, uint64, error) {
+	if path == "" {
+		return nil, 0, 0, errors.New("server: socket path is required")
+	}
+	if len(path) > maxUnixSocketPath {
+		return nil, 0, 0, fmt.Errorf("server: socket path too long (%d bytes, max %d)", len(path), maxUnixSocketPath)
+	}
+	if err := validateSocketDirectory(path); err != nil {
+		return nil, 0, 0, err
+	}
+	if err := prepareExistingSocket(path); err != nil {
+		return nil, 0, 0, err
 	}
 
-	// Create the socket with no group/other permissions even if the process
-	// umask is permissive. Serialize the temporary umask change.
+	// Create the socket with mode 0600 from the start via the process umask;
+	// this avoids a chmod-by-path race after bind. Serialize the temporary
+	// umask change.
 	listenMu.Lock()
 	old := syscall.Umask(0177)
 	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
@@ -336,22 +419,18 @@ func listenUnixSocket(path string) (*net.UnixListener, uint64, uint64, error) {
 		return nil, 0, 0, fmt.Errorf("server: listen %s: %w", path, err)
 	}
 	ln.SetUnlinkOnClose(false)
-	if err := os.Chmod(path, 0600); err != nil {
-		_ = ln.Close()
-		_ = os.Remove(path)
-		return nil, 0, 0, fmt.Errorf("server: chmod socket: %w", err)
-	}
 	fi, err := os.Lstat(path)
 	if err != nil {
 		_ = ln.Close()
-		_ = os.Remove(path)
 		return nil, 0, 0, fmt.Errorf("server: stat socket: %w", err)
 	}
 	st, ok := fi.Sys().(*syscall.Stat_t)
-	if !ok {
+	if !ok || fi.Mode()&os.ModeSocket == 0 || int(st.Uid) != os.Getuid() || fi.Mode().Perm() != 0600 {
 		_ = ln.Close()
-		_ = os.Remove(path)
-		return nil, 0, 0, errors.New("server: cannot stat socket inode")
+		if ok && fi.Mode()&os.ModeSocket != 0 && int(st.Uid) == os.Getuid() {
+			_ = os.Remove(path)
+		}
+		return nil, 0, 0, fmt.Errorf("server: socket %s has unexpected type, owner or mode", path)
 	}
 	return ln, uint64(st.Dev), st.Ino, nil
 }
@@ -482,21 +561,34 @@ func (s *Server) handshakeError(fc *protocol.FramedConn, err error) {
 
 func (s *Server) cleanupUnstarted(cmd *exec.Cmd, master *os.File) {
 	_ = master.Close()
-	if cmd.Process != nil {
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGHUP)
-	}
+	var reaped atomic.Bool
 	done := make(chan struct{})
 	go func() {
 		_ = cmd.Wait()
+		reaped.Store(true)
 		close(done)
 	}()
+	if cmd.Process != nil && !reaped.Load() {
+		select {
+		case <-done:
+		default:
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGHUP)
+		}
+	}
 	timer := time.NewTimer(s.cfg.TerminateGrace)
 	defer timer.Stop()
 	select {
 	case <-done:
 	case <-timer.C:
-		if cmd.Process != nil {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if !reaped.Load() && cmd.Process != nil {
+			select {
+			case <-done:
+			default:
+				// Re-check after draining done to avoid signaling a reused pgrp.
+				if !reaped.Load() {
+					_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+				}
+			}
 		}
 		<-done
 	}
@@ -507,7 +599,7 @@ func startPTYCommand(cmd *exec.Cmd, env []string, ws pty.Winsize) (*os.File, err
 	if err != nil {
 		return nil, err
 	}
-	if err := pty.SetWinsize(slave.Fd(), ws); err != nil {
+	if err := pty.SetWinsizeFile(slave, ws); err != nil {
 		_ = master.Close()
 		_ = slave.Close()
 		return nil, err

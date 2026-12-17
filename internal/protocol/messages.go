@@ -60,18 +60,22 @@ type ErrorMessage struct {
 }
 
 // Allowlisted signal numbers accepted in Signal frames.
+//
+// SIGTSTP/SIGCONT job-control signalling is intentionally not supported: the
+// server has no way to resume a stopped session and forwarding TSTP would
+// wedge it. Ctrl-Z bytes still reach the server PTY line discipline, where an
+// interactive shell can manage its own jobs.
 const (
 	SigHup  uint8 = 1
 	SigInt  uint8 = 2
 	SigQuit uint8 = 3
 	SigTerm uint8 = 15
-	SigTstp uint8 = 20
 )
 
 // ValidSignal reports whether sig is in the allowed set.
 func ValidSignal(sig uint8) bool {
 	switch sig {
-	case SigHup, SigInt, SigQuit, SigTerm, SigTstp:
+	case SigHup, SigInt, SigQuit, SigTerm:
 		return true
 	default:
 		return false
@@ -89,8 +93,6 @@ func SignalName(sig uint8) string {
 		return "QUIT"
 	case SigTerm:
 		return "TERM"
-	case SigTstp:
-		return "TSTP"
 	default:
 		return fmt.Sprintf("%d", sig)
 	}
@@ -164,6 +166,9 @@ func SanitizeErrorText(text string) string {
 // FilterClientEnv extracts allowlisted variables from an environment slice.
 // Invalid and non-allowlisted variables are skipped. The result is sorted by
 // key and duplicates are resolved last-wins, matching normal environment rules.
+// At most MaxEnvVars variables are returned: the core variables (TERM,
+// COLORTERM, LANG) are always kept, and LC_* keys are included in sorted order
+// up to the limit.
 func FilterClientEnv(environ []string) []EnvVar {
 	filtered := make(map[string]string)
 	for _, entry := range environ {
@@ -182,6 +187,28 @@ func FilterClientEnv(environ []string) []EnvVar {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
+	if len(keys) > MaxEnvVars {
+		var core, lc []string
+		for _, k := range keys {
+			if strings.HasPrefix(k, "LC_") {
+				lc = append(lc, k)
+			} else {
+				core = append(core, k)
+			}
+		}
+		selected := make([]string, 0, MaxEnvVars)
+		if len(core) > MaxEnvVars {
+			core = core[:MaxEnvVars]
+		}
+		selected = append(selected, core...)
+		remaining := MaxEnvVars - len(selected)
+		if remaining > len(lc) {
+			remaining = len(lc)
+		}
+		selected = append(selected, lc[:remaining]...)
+		sort.Strings(selected)
+		keys = selected
+	}
 	out := make([]EnvVar, 0, len(keys))
 	for _, k := range keys {
 		out = append(out, EnvVar{Key: k, Value: filtered[k]})
