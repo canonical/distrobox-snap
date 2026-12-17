@@ -25,9 +25,12 @@ auto-creating the default container.
   (static Go binaries; protocol in `PROTOCOL.md`). `toolboxd` is the
   `daemon-scope: user` service in the snap; `toolbox-shell` is the
   privilege-free static client.
-- `cmd/seed-import` — short-lived socket-activated user service. systemd
-  passes the listening fd from the snapd-generated socket unit
-  (`snap.distrobox.seed-import.seed-import-socket.socket`); the process
+- `cmd/seed-import` — short-lived socket-activated user service. It
+  first applies the `userfilter` desktop-user check (non-desktop
+  activations exit 0 cleanly before provisioning or opening the
+  activation fd); then systemd passes the listening fd from the
+  snapd-generated socket unit
+  (`snap.distrobox.seed-import.seed-import-socket.socket`) and the process
   accepts one toolboxd connection, handles one fixed-scope request, and
   exits so the next activation gets a fresh mount namespace and seed view.
 - `internal/userfilter` — desktop-user check against Ubuntu Core's
@@ -218,15 +221,27 @@ lock, before the image/create steps:
   `simple`, `daemon-scope: user`, `restart-condition: never`. Snapd
   renders the user socket as `%t/snap.<instance>/seed-import.sock`
   (unit `snap.distrobox.seed-import.seed-import-socket.socket`) and
-  starts `snap.distrobox.seed-import.service` on connection. The service
-  receives the listening fd via systemd socket activation
-  (`LISTEN_FDS=1`, `LISTEN_PID`, fd 3), accepts one connection, checks
-  `SO_PEERCRED` UID, handles exactly one bounded JSON request
-  (`version`, fixed `image` `localhost/ubuntu-toolbox:26.04`, fixed
-  `container` `ubuntu`), writes one response and exits. The socket unit
-  keeps listening, so the next request activates a brand-new process with
-  a fresh mount namespace and a fresh view of the current seed revision.
-  No systemd D-Bus is used.
+  starts `snap.distrobox.seed-import.service` on connection. Before
+  provisioning user configuration, using the activation fd or touching
+  Podman, the service applies the same `userfilter.Check` as `toolboxd`
+  against `/var/lib/extrausers/passwd` and `SNAP_REAL_HOME`. Root, system
+  users, GDM greeter/wizard/dynamic users, accounts absent from
+  extrausers, disabled shells and home mismatches log a message and exit
+  0 cleanly, so a global user-manager activation cannot import or create
+  files/containers. An eligible desktop user proceeds: the service
+  receives the listening fd via systemd socket activation (`LISTEN_FDS=1`,
+  `LISTEN_PID`, fd 3), accepts one connection, checks `SO_PEERCRED` UID,
+  handles exactly one bounded JSON request (`version`, fixed `image`
+  `localhost/ubuntu-toolbox:26.04`, fixed `container` `ubuntu`), writes
+  one response and exits. The socket unit keeps listening, so the next
+  request activates a brand-new process with a fresh mount namespace and
+  a fresh view of the current seed revision. No systemd D-Bus is used.
+  Snapd globally enables user socket units and its socket schema has only
+  `listen-stream`/`socket-mode` (no per-user condition), so non-desktop
+  managers may still have an idle socket file such as
+  `/run/user/0/snap.distrobox/seed-import.sock`; root owns its runtime
+  and any activation exits cleanly 0 as above (documented residual
+  limitation).
 - In the service, `podman container exists ubuntu` and (unless an
   incomplete-import marker exists) `podman image exists
   localhost/ubuntu-toolbox:26.04` run first. If the container or image
@@ -436,7 +451,12 @@ slot snap's private runtime directory when started as a snap user service.
 - Per-user manager filtering: only real extrausers desktop accounts may
   start the daemon or spawn sessions; root, GDM greeter, initial-setup
   wizard/dynamic users and system users exit cleanly with no socket or
-  container. The backend re-checks before auto-create/session spawn.
+  container. The backend re-checks before auto-create/session spawn, and
+  the socket-activated `seed-import` service applies the same filter
+  before provisioning, activation or Podman access. Snapd still binds its
+  user socket unit globally for non-desktop managers; those idle socket
+  files remain a documented residual limitation, and activation exits
+  cleanly 0 without side effects.
 - The daemon never emits OSC 777; no systemd cgroup manager or session
   D-Bus is used.
 - Environment allowlist (`TERM`, `COLORTERM`, `LANG`, `LC_*`) validated on
@@ -504,7 +524,8 @@ skip-without-seed, flock serialization, interrupted/cleanup-failure
 recovery, no long-lived seed file handles, hash-verified copy to a
 private temp dir under `$SNAP_USER_COMMON`, temporary/lock cleanup,
 socket RPC validation/peer-UID checks, single-request service lifecycle,
-fake and real fd-3 socket activation, fixed image/container scope, and
+fake and real fd-3 socket activation, seed-import desktop-user filtering
+before provisioning/activation, fixed image/container scope, and
 backend socket-client auto-create wiring under the existing lock; also
 snap metadata checks for the missing display/audio plugs, socket entry,
 service plugs and content-plug attachment; plus
@@ -552,6 +573,12 @@ greeter/wizard names/homes, disabled shells and mismatched
   refresh/removal while `toolboxd` is running, and a fresh import seeing
   refreshed seed content without a daemon restart or pause-process
   restart.
+- V3 live check of seed-import desktop-user filtering: activating the
+  root/greeter/wizard socket (or running `seed-import` as a non-desktop
+  user) must exit 0 without provisioning, creating temp/lock files or
+  touching Podman; a real extrausers desktop user must still import. The
+  idle non-desktop socket file itself remains a documented residual
+  limitation of snapd's globally enabled user socket units.
 - V3 checks that Podman pull/create use the snap-owned policy.json via
   the wrapper HOME override without touching the real hidden home
   config, and that the seed-import helper recovers cleanly from an

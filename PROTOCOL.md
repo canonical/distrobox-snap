@@ -189,7 +189,10 @@ backend calls the short-lived socket-activated `seed-import` user service over
 the same-snap Unix socket `$XDG_RUNTIME_DIR/seed-import.sock` (mode `0600`,
 owned by snapd's `snap.distrobox.seed-import.seed-import-socket.socket` unit)
 under its existing auto-create lock. Each connection is handled by a fresh
-`seed-import` process that accepts one request and exits. Its private RPC
+`seed-import` process that first applies the same extrausers desktop-user
+filter as `toolboxd` (non-desktop users exit 0 cleanly without provisioning,
+opening the activation fd or touching Podman), then accepts one request and
+exits. Its private RPC
 (version 1, one bounded newline-delimited JSON request/response of at most
 4 KiB) carries only the fixed image `localhost/ubuntu-toolbox:26.04` and fixed
 container `ubuntu`, validates the peer UID with `SO_PEERCRED`, and rejects
