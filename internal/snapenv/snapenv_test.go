@@ -341,6 +341,64 @@ func TestProvisionSeparatesAppConfigs(t *testing.T) {
 	}
 }
 
+func TestIsolatedPodmanEnvResolvesExactRealUserPaths(t *testing.T) {
+	env := testEnv(t, "toolboxd")
+	// Simulate the isolated create path where HOME was already rewritten and
+	// snap variables were scrubbed by BuildChildEnv.
+	base := []string{
+		"HOME=" + filepath.Join(env.RealHome, "snap", "distrobox", "common"),
+		"PATH=/usr/bin:/bin",
+		"DISTROBOX_SNAP_APP=toolboxd",
+		"SSH_AUTH_SOCK=/secret",
+		"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus",
+	}
+	for _, tc := range []struct {
+		name string
+		out  []string
+	}{
+		{"isolated", BuildIsolatedPodmanEnv(base, env)},
+		{"classic", BuildPodmanEnv(BuildDistroboxEnv(base, env), env)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := mapFromSlice(tc.out)
+			if m["HOME"] != env.UserCommon {
+				t.Fatalf("podman HOME = %q, want %q", m["HOME"], env.UserCommon)
+			}
+			if m["SNAP_REAL_HOME"] != env.RealHome || m["SNAP_USER_COMMON"] != env.UserCommon {
+				t.Fatalf("real path vars = %q %q", m["SNAP_REAL_HOME"], m["SNAP_USER_COMMON"])
+			}
+			resolved, err := Resolve(func(k string) string { return m[k] }, "/snap/distrobox/x1/bin/podman")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resolved.RealHome != env.RealHome {
+				t.Fatalf("wrapper realHome = %q, want %q", resolved.RealHome, env.RealHome)
+			}
+			if resolved.UserCommon != env.UserCommon {
+				t.Fatalf("wrapper userCommon = %q, want %q", resolved.UserCommon, env.UserCommon)
+			}
+			if resolved.UserData != env.UserData {
+				t.Fatalf("wrapper userData = %q, want %q", resolved.UserData, env.UserData)
+			}
+			if resolved.GraphRoot() != env.GraphRoot() {
+				t.Fatalf("wrapper graphroot = %q, want %q", resolved.GraphRoot(), env.GraphRoot())
+			}
+			if strings.Contains(resolved.GraphRoot(), filepath.Join(env.UserCommon, "snap", "distrobox", "common")) {
+				t.Fatalf("nested graphroot: %q", resolved.GraphRoot())
+			}
+			if resolved.StorageConfPath() != env.StorageConfPath() {
+				t.Fatalf("wrapper storage.conf = %q, want %q", resolved.StorageConfPath(), env.StorageConfPath())
+			}
+			if resolved.ContainersConfPath() != env.ContainersConfPath() {
+				t.Fatalf("wrapper containers.conf = %q, want %q", resolved.ContainersConfPath(), env.ContainersConfPath())
+			}
+			if resolved.ProfileConfigPath() != env.ProfileConfigPath() {
+				t.Fatalf("wrapper profile = %q, want %q", resolved.ProfileConfigPath(), env.ProfileConfigPath())
+			}
+		})
+	}
+}
+
 func mapFromSlice(env []string) map[string]string {
 	m := map[string]string{}
 	for _, entry := range env {
@@ -821,7 +879,7 @@ func TestBuildIsolatedPodmanEnvRemovesSecrets(t *testing.T) {
 	m := mapFromSlice(BuildIsolatedPodmanEnv(base, env))
 	for _, gone := range []string{
 		"SSH_AUTH_SOCK", "DBUS_SESSION_BUS_ADDRESS", "SYSTEMD_EXEC_PID",
-		"XDG_ACTIVATION_TOKEN", "ARBITRARY_SECRET", "SNAP", "SNAP_REAL_HOME",
+		"XDG_ACTIVATION_TOKEN", "ARBITRARY_SECRET", "SNAP",
 		"LD_PRELOAD",
 	} {
 		if _, ok := m[gone]; ok {
@@ -836,6 +894,9 @@ func TestBuildIsolatedPodmanEnvRemovesSecrets(t *testing.T) {
 	}
 	if m["XDG_RUNTIME_DIR"] != "/run/user/1000/snap.distrobox" {
 		t.Errorf("XDG_RUNTIME_DIR = %q", m["XDG_RUNTIME_DIR"])
+	}
+	if m["SNAP_REAL_HOME"] != env.RealHome || m["SNAP_USER_COMMON"] != env.UserCommon || m["SNAP_USER_DATA"] != env.UserData {
+		t.Errorf("real snap user paths not preserved: %+v", m)
 	}
 	if m["CONTAINERS_CONF"] != env.ContainersConfPath() {
 		t.Errorf("CONTAINERS_CONF = %q", m["CONTAINERS_CONF"])

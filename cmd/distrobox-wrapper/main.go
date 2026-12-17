@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
+	"time"
 
 	"github.com/canonical/distrobox-snap/internal/profile"
 	"github.com/canonical/distrobox-snap/internal/snapenv"
@@ -65,6 +66,14 @@ func run() error {
 			return wrapper.RunIsolatedCreate(context.Background(), env, os.Environ(), *plan.Isolated, nil)
 		}
 		return execUpstream(env, append([]string{"create"}, plan.Classic...))
+	}
+	if len(args) > 0 && args[0] == "enter" {
+		if name, ok := wrapper.EnterTarget(args[1:], wrapper.DefaultCreateName); ok {
+			if err := wrapper.WaitForDBusProxy(context.Background(), env, name, "", 5*time.Second); err != nil {
+				return err
+			}
+		}
+		return execUpstream(env, args)
 	}
 	return execUpstream(env, args)
 }

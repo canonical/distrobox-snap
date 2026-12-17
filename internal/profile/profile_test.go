@@ -274,6 +274,8 @@ func TestValidateDBusAllowlist(t *testing.T) {
 		"ca.desrt.dconf",
 		"org.a11y.Bus",
 		"org.a11y.*",
+		"org.freedesktop.atspi",
+		"org.atspi",
 		"org.gnome.Shell",
 		"org.gnome.Shell.Extensions",
 		"org.gnome.SessionManager",
@@ -293,6 +295,48 @@ func TestValidateDBusAllowlist(t *testing.T) {
 		if err := o.Validate(home); err == nil {
 			t.Errorf("Validate accepted forbidden own name %q", name)
 		}
+	}
+}
+
+func TestDBusProfileOptInOwnAllowlist(t *testing.T) {
+	dir := t.TempDir()
+	home := filepath.Join(dir, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "profile.json")
+	content := `{"version":1,"default_profile":"isolated","isolated":{"dbus":{"mode":"proxy","proxy":{"own":["org.xfce.mousepad"]}}}}`
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p, err := Load(path, home)
+	if err != nil {
+		t.Fatalf("Load dbus.proxy.own: %v", err)
+	}
+	if len(p.Isolated.DBus.Own) != 1 || p.Isolated.DBus.Own[0] != "org.xfce.mousepad" {
+		t.Fatalf("proxy.own = %v", p.Isolated.DBus.Own)
+	}
+	if got := p.Isolated.DBus.Allow; len(got) == 0 || got[0] != "org.freedesktop.Notifications" {
+		t.Fatalf("default talk policy lost: %v", got)
+	}
+	// Forbidden own names are rejected.
+	bad := filepath.Join(dir, "bad.json")
+	for _, name := range []string{"org.freedesktop.systemd1", "org.freedesktop.secrets", "org.freedesktop.portal.Desktop", "ca.desrt.dconf", "org.a11y.atspi.Registry", "org.gnome.Shell"} {
+		content := `{"version":1,"isolated":{"dbus":{"mode":"proxy","proxy":{"own":["` + name + `"]}}}}`
+		if err := os.WriteFile(bad, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(bad, home); err == nil {
+			t.Errorf("Load accepted forbidden dbus.proxy.own %q", name)
+		}
+	}
+	// Conflicting top-level and nested own lists are rejected.
+	conflict := filepath.Join(dir, "conflict.json")
+	if err := os.WriteFile(conflict, []byte(`{"version":1,"isolated":{"dbus":{"own":["org.xfce.mousepad"],"proxy":{"own":["org.xfce.mousepad"]}}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(conflict, home); err == nil {
+		t.Fatal("Load accepted duplicate top-level and proxy.own")
 	}
 }
 

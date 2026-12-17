@@ -372,6 +372,7 @@ func TestBuildCreateArgsGolden(t *testing.T) {
 		"--env", "container=podman",
 		"--env", "CONTAINER_ID=ubuntu",
 		"--env", "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/toolbox-dbus/bus",
+		"--env", "GSETTINGS_BACKEND=keyfile",
 		"--env", "TERMINFO_DIRS=/usr/share/terminfo",
 		"--volume", "/dev/null:/run/.distrobox.rootless:ro",
 		"--volume", "/dev/null:/run/.distrobox.isolated:ro",
@@ -636,6 +637,7 @@ func TestPrepareExecStrictEnvAndRewrites(t *testing.T) {
 		"--env=PIPEWIRE_RUNTIME_DIR=/run/user/1000",
 		"--env=XDG_RUNTIME_DIR=/run/user/1000",
 		"--env=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/toolbox-dbus/bus",
+		"--env=GSETTINGS_BACKEND=keyfile",
 		"--env=XDG_SESSION_TYPE=wayland", "--env=XDG_CURRENT_DESKTOP=ubuntu:GNOME",
 		"--env=XDG_SESSION_DESKTOP=ubuntu",
 		"--env=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
@@ -978,5 +980,8 @@ func TestPrepareExecDBusModeProxyAndNone(t *testing.T) {
 	}
 	if !strings.Contains(joinedNone, "--env=XDG_RUNTIME_DIR=/run/user/1000") {
 		t.Fatalf("mode none missing XDG_RUNTIME_DIR: %s", joinedNone)
+	}
+	if !strings.Contains(joinedNone, "--env=GSETTINGS_BACKEND=keyfile") {
+		t.Fatalf("mode none missing GSETTINGS_BACKEND=keyfile: %s", joinedNone)
 	}
 }

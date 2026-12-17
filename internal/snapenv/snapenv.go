@@ -727,14 +727,14 @@ func BuildToolboxdEnv(base []string, e Env) []string {
 	return envSlice(m)
 }
 
-// BuildPodmanEnv constructs the environment for the staged podman binary,
-// giving it the staged shared libraries and helper paths without leaking
-// loader variables into user containers.
 // BuildIsolatedPodmanEnv constructs a minimal snap podman environment for
 // isolated containers: only the variables the snap wrappers and Podman need
 // are kept from base, so daemon/session secrets (SSH agent, D-Bus, systemd
 // manager variables, arbitrary user env) never reach podman's process
-// environment. The wrapper then adds staged libraries, helper paths and the
+// environment. SNAP_REAL_HOME/SNAP_USER_COMMON (and SNAP_USER_DATA) are
+// preserved/restored so the podman wrapper resolves the same real user
+// paths instead of falling back to HOME=SNAP_USER_COMMON and nesting
+// UserCommon. The wrapper then adds staged libraries, helper paths and the
 // snap-owned HOME/config paths.
 func BuildIsolatedPodmanEnv(base []string, e Env) []string {
 	keepExact := map[string]bool{
@@ -745,6 +745,7 @@ func BuildIsolatedPodmanEnv(base []string, e Env) []string {
 		"XDG_CONFIG_HOME":            true, "XDG_DATA_HOME": true,
 		"XDG_CACHE_HOME": true, "XDG_STATE_HOME": true,
 		"TERM": true, "LANG": true,
+		"SNAP_REAL_HOME": true, "SNAP_USER_COMMON": true, "SNAP_USER_DATA": true,
 	}
 	filtered := make(map[string]string)
 	for k, v := range envMap(base) {
@@ -755,10 +756,22 @@ func BuildIsolatedPodmanEnv(base []string, e Env) []string {
 	return BuildPodmanEnv(envSlice(filtered), e)
 }
 
+// BuildPodmanEnv constructs the environment for the staged podman binary,
+// giving it the staged shared libraries and helper paths without leaking
+// loader variables into user containers.
 func BuildPodmanEnv(base []string, e Env) []string {
 	m := envMap(base)
 	delete(m, "LD_PRELOAD")
 	delete(m, "LD_AUDIT")
+	// Rootless podman can re-exec the snap podman wrapper; keep the real
+	// user paths visible so the wrapper never falls back to deriving
+	// realHome from HOME (which is set to SNAP_USER_COMMON below and would
+	// nest snap/distrobox/common inside itself).
+	m["SNAP_REAL_HOME"] = e.RealHome
+	m["SNAP_USER_COMMON"] = e.UserCommon
+	if e.UserData != "" {
+		m["SNAP_USER_DATA"] = e.UserData
+	}
 
 	prefix := strings.Join([]string{
 		e.BinDir(),

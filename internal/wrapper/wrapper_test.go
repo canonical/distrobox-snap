@@ -2,11 +2,13 @@ package wrapper_test
 
 import (
 	"context"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/canonical/distrobox-snap/internal/isolated"
 	"github.com/canonical/distrobox-snap/internal/profile"
@@ -328,5 +330,125 @@ func TestRunIsolatedCreatePullsMissingImageAndRejectsExistingContainer(t *testin
 	}}
 	if err := wrapper.RunIsolatedCreate(context.Background(), env, []string{"DISTROBOX_SNAP_APP=distrobox"}, req, existing); err == nil || !strings.Contains(err.Error(), "already exists") {
 		t.Fatalf("existing container error = %v", err)
+	}
+}
+
+func TestEnterTargetParsing(t *testing.T) {
+	cases := []struct {
+		args []string
+		want string
+	}{
+		{[]string{"box"}, "box"},
+		{[]string{"--name", "box"}, "box"},
+		{[]string{"--name=box"}, "box"},
+		{[]string{"-n", "box", "--", "/bin/sh"}, "box"},
+		{[]string{"--yes", "--no-tty", "box"}, "box"},
+		{[]string{"--additional-flags", "--env=X=1", "box"}, "box"},
+		{[]string{"--name=box", "other"}, "box"},
+		{nil, wrapper.DefaultCreateName},
+	}
+	for _, tc := range cases {
+		got, ok := wrapper.EnterTarget(tc.args, wrapper.DefaultCreateName)
+		if !ok || got != tc.want {
+			t.Errorf("EnterTarget(%v) = (%q, %v), want (%q, true)", tc.args, got, ok, tc.want)
+		}
+	}
+	for _, args := range [][]string{{"--name"}, {"--name", "bad name"}, {"--additional-flags"}} {
+		if got, ok := wrapper.EnterTarget(args, wrapper.DefaultCreateName); ok {
+			t.Errorf("EnterTarget(%v) = (%q, true), want false", args, got)
+		}
+	}
+}
+
+func shortWrapperDir(t *testing.T) string {
+	t.Helper()
+	bases := []string{}
+	if b := os.Getenv("TOOLBOX_TEST_TMPDIR"); b != "" {
+		bases = append(bases, b)
+	}
+	if b := os.Getenv("TMPDIR"); b != "" {
+		bases = append(bases, b)
+	}
+	bases = append(bases, "/tmp")
+	for _, base := range bases {
+		dir, err := os.MkdirTemp(base, "wr-")
+		if err != nil {
+			continue
+		}
+		if len(filepath.Join(dir, "snap.distrobox", "dbus-proxy", "box", "bus")) <= 100 {
+			t.Cleanup(func() { _ = os.RemoveAll(dir) })
+			return dir
+		}
+		_ = os.RemoveAll(dir)
+	}
+	t.Fatal("no short temp dir for wrapper socket tests")
+	return ""
+}
+
+func TestWaitForProxySocketAndDBusProxy(t *testing.T) {
+	ctx := context.Background()
+	root := shortWrapperDir(t)
+	// Missing socket times out briefly.
+	missing := filepath.Join(root, "missing.sock")
+	if err := wrapper.WaitForProxySocket(ctx, missing, 120*time.Millisecond, 20*time.Millisecond); err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("missing socket error = %v", err)
+	}
+	// Socket appearing shortly after the wait starts is accepted.
+	socketPath := filepath.Join(root, "late.sock")
+	lnErr := make(chan error, 1)
+	go func() {
+		time.Sleep(80 * time.Millisecond)
+		ln, err := net.Listen("unix", socketPath)
+		if err != nil {
+			lnErr <- err
+			return
+		}
+		lnErr <- nil
+		defer ln.Close()
+		time.Sleep(300 * time.Millisecond)
+	}()
+	if err := wrapper.WaitForProxySocket(ctx, socketPath, 2*time.Second, 20*time.Millisecond); err != nil {
+		t.Fatalf("WaitForProxySocket late listener: %v", err)
+	}
+	if err := <-lnErr; err != nil {
+		t.Fatal(err)
+	}
+	// WaitForDBusProxy: missing snapshot and dbus.mode=none are no-ops.
+	env := snapenv.Env{
+		SnapName: "distrobox", Instance: "distrobox", Revision: "x1",
+		SnapRoot: "/snap/distrobox/x1", UserCommon: filepath.Join(root, "common"),
+		RealHome: filepath.Join(root, "home"),
+	}
+	if err := wrapper.WaitForDBusProxy(ctx, env, "box", filepath.Join(root, "rt"), 100*time.Millisecond); err != nil {
+		t.Fatalf("missing snapshot wait = %v", err)
+	}
+	p := profile.DefaultIsolated()
+	p.DBus.Mode = profile.DBusModeNone
+	rt := profile.Runtime{UID: 1000, User: "alice", UserHome: "/home/alice", HostHome: env.RealHome}
+	snapPath := filepath.Join(env.UserCommon, "containers", "box", "profile.json")
+	if err := profile.SaveSnapshot(snapPath, profile.NewIsolatedSnapshot("box", "img:1", p, rt)); err != nil {
+		t.Fatal(err)
+	}
+	if err := wrapper.WaitForDBusProxy(ctx, env, "box", filepath.Join(root, "rt"), 100*time.Millisecond); err != nil {
+		t.Fatalf("none mode wait = %v", err)
+	}
+	// Proxy mode waits for the exact per-container proxy socket.
+	p.DBus.Mode = profile.DBusModeProxy
+	if err := profile.SaveSnapshot(snapPath, profile.NewIsolatedSnapshot("box", "img:1", p, rt)); err != nil {
+		t.Fatal(err)
+	}
+	runtimeBase := filepath.Join(root, "rt")
+	proxyDir := filepath.Join(runtimeBase, "snap.distrobox", "dbus-proxy", "box")
+	if err := os.MkdirAll(proxyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	proxySock := filepath.Join(proxyDir, "bus")
+	ln, err := net.Listen("unix", proxySock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	if err := wrapper.WaitForDBusProxy(ctx, env, "box", runtimeBase, time.Second); err != nil {
+		t.Fatalf("proxy mode wait = %v", err)
 	}
 }

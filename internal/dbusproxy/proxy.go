@@ -32,6 +32,7 @@ const (
 	defaultRestartBackoff = 250 * time.Millisecond
 	maxRestartBackoff     = 5 * time.Second
 	defaultMonitorPeriod  = 5 * time.Second
+	defaultScanPeriod     = 2 * time.Second
 )
 
 // ContainerStateFunc reports whether a container exists and is running.
@@ -62,6 +63,12 @@ type Config struct {
 	// MonitorInterval controls checking that an active container still
 	// exists; default 5s, negative disables the monitor.
 	MonitorInterval time.Duration
+	// ScanInterval controls the periodic reconciliation of isolated
+	// container snapshots (ensure proxies for existing containers, clean
+	// snapshots/proxy dirs for removed containers). Default 2s, negative
+	// disables. The scanner is only started when ContainerState is set and
+	// Env.UserCommon is non-empty.
+	ScanInterval time.Duration
 	// ContainerState is called on unexpected proxy exit and by the monitor.
 	ContainerState ContainerStateFunc
 	// Debug enables xdg-dbus-proxy --log.
@@ -80,13 +87,16 @@ type Manager struct {
 	stopTimeout    time.Duration
 	restartBackoff time.Duration
 	monitorPeriod  time.Duration
+	scanPeriod     time.Duration
 	containerState ContainerStateFunc
 	debug          bool
 
-	mu      sync.Mutex
-	slots   map[string]*slot
-	closed  bool
-	nextGen uint64
+	mu       sync.Mutex
+	slots    map[string]*slot
+	closed   bool
+	nextGen  uint64
+	scanStop chan struct{}
+	scanDone chan struct{}
 }
 
 type slot struct {
@@ -94,6 +104,7 @@ type slot struct {
 	dir         string
 	socket      string
 	talk        []string
+	own         []string
 	debug       bool
 	policyKey   string
 	generation  uint64
@@ -199,7 +210,10 @@ func NewManager(cfg Config) (*Manager, error) {
 	if cfg.MonitorInterval == 0 {
 		cfg.MonitorInterval = defaultMonitorPeriod
 	}
-	return &Manager{
+	if cfg.ScanInterval == 0 {
+		cfg.ScanInterval = defaultScanPeriod
+	}
+	m := &Manager{
 		env:            cfg.Env,
 		uid:            cfg.UID,
 		binary:         cfg.Binary,
@@ -210,10 +224,17 @@ func NewManager(cfg Config) (*Manager, error) {
 		stopTimeout:    cfg.StopTimeout,
 		restartBackoff: cfg.RestartBackoff,
 		monitorPeriod:  cfg.MonitorInterval,
+		scanPeriod:     cfg.ScanInterval,
 		containerState: cfg.ContainerState,
 		debug:          cfg.Debug,
 		slots:          make(map[string]*slot),
-	}, nil
+	}
+	if cfg.ScanInterval > 0 && cfg.ContainerState != nil && cfg.Env.UserCommon != "" {
+		m.scanStop = make(chan struct{})
+		m.scanDone = make(chan struct{})
+		go m.scanLoop(m.scanStop, m.scanDone)
+	}
+	return m, nil
 }
 
 // HostBusAddress is the session bus address the proxy connects to.
@@ -238,7 +259,8 @@ func (m *Manager) SocketPath(container string) (string, error) {
 
 // BuildProxyArgs builds the exact xdg-dbus-proxy argv for an isolated
 // container: --fd=<sync-fd> global option before the address/socket pair,
-// then --filter and --talk entries. No --own/--see is ever emitted.
+// then --filter and --talk entries, followed by opt-in --own entries. No
+// --see is ever emitted; --own is omitted when own is empty.
 func BuildProxyArgs(binary, hostBusAddress, socketPath string, talk, own []string, syncFD int, debug bool) ([]string, error) {
 	if binary == "" || !filepath.IsAbs(binary) || strings.ContainsAny(binary, "\x00\r\n") {
 		return nil, fmt.Errorf("invalid xdg-dbus-proxy path %q", binary)
@@ -252,9 +274,6 @@ func BuildProxyArgs(binary, hostBusAddress, socketPath string, talk, own []strin
 	if syncFD <= 2 {
 		return nil, fmt.Errorf("invalid sync fd %d", syncFD)
 	}
-	if len(own) > 0 {
-		return nil, errors.New("dbus proxy name ownership (--own) is not permitted")
-	}
 	seen := map[string]bool{}
 	talkArgs := make([]string, 0, len(talk))
 	for _, name := range talk {
@@ -267,6 +286,18 @@ func BuildProxyArgs(binary, hostBusAddress, socketPath string, talk, own []strin
 		seen[name] = true
 		talkArgs = append(talkArgs, "--talk="+name)
 	}
+	seenOwn := map[string]bool{}
+	ownArgs := make([]string, 0, len(own))
+	for _, name := range own {
+		if err := profile.ValidateDBusPolicyName(name); err != nil {
+			return nil, err
+		}
+		if seenOwn[name] {
+			return nil, fmt.Errorf("duplicate dbus own name %q", name)
+		}
+		seenOwn[name] = true
+		ownArgs = append(ownArgs, "--own="+name)
+	}
 	args := []string{
 		binary,
 		fmt.Sprintf("--fd=%d", syncFD),
@@ -278,11 +309,12 @@ func BuildProxyArgs(binary, hostBusAddress, socketPath string, talk, own []strin
 		args = append(args, "--log")
 	}
 	args = append(args, talkArgs...)
+	args = append(args, ownArgs...)
 	return args, nil
 }
 
-func policyKey(talk []string, debug bool) string {
-	return fmt.Sprintf("debug=%t;talk=%s", debug, strings.Join(talk, "\x00"))
+func policyKey(talk, own []string, debug bool) string {
+	return fmt.Sprintf("debug=%t;talk=%s;own=%s", debug, strings.Join(talk, "\x00"), strings.Join(own, "\x00"))
 }
 
 func ensureProxyDir(dir string) error {
@@ -360,14 +392,11 @@ func (m *Manager) Ensure(ctx context.Context, container string, dbus profile.DBu
 	default:
 		return "", fmt.Errorf("invalid dbus mode %q", dbus.Mode)
 	}
-	if len(dbus.Own) > 0 {
-		return "", errors.New("dbus proxy name ownership (--own) is not permitted")
-	}
 	dir, socket, err := m.ProxyPaths(container)
 	if err != nil {
 		return "", err
 	}
-	key := policyKey(dbus.Allow, m.debug)
+	key := policyKey(dbus.Allow, dbus.Own, m.debug)
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -386,6 +415,7 @@ func (m *Manager) Ensure(ctx context.Context, container string, dbus profile.DBu
 		dir:       dir,
 		socket:    socket,
 		talk:      append([]string(nil), dbus.Allow...),
+		own:       append([]string(nil), dbus.Own...),
 		debug:     m.debug,
 		policyKey: key,
 	}
@@ -406,7 +436,7 @@ func (m *Manager) startSlotLocked(ctx context.Context, slot *slot) error {
 	if err := removeStaleProxySocket(slot.socket); err != nil {
 		return err
 	}
-	argv, err := BuildProxyArgs(m.binary, m.HostBusAddress(), slot.socket, slot.talk, nil, SyncFD, slot.debug)
+	argv, err := BuildProxyArgs(m.binary, m.HostBusAddress(), slot.socket, slot.talk, slot.own, SyncFD, slot.debug)
 	if err != nil {
 		return err
 	}
@@ -547,11 +577,12 @@ func (m *Manager) waitProcess(slot *slot, gen uint64, cmd *exec.Cmd, procDone ch
 	}
 	slot.exited = true
 	talk := append([]string(nil), slot.talk...)
+	own := append([]string(nil), slot.own...)
 	debug := slot.debug
 	m.mu.Unlock()
 
 	m.logger.Printf("dbus-proxy[%s] exited unexpectedly: %v%s", slot.container, err, errorSuffix(writer.Tail()))
-	go m.restartLoop(slot.container, slot, gen, talk, debug)
+	go m.restartLoop(slot.container, slot, gen, talk, own, debug)
 }
 
 // stopSlotLocked stops one proxy process and removes its socket. If
@@ -646,6 +677,16 @@ func (m *Manager) Close() error {
 		return nil
 	}
 	m.closed = true
+	scanStop := m.scanStop
+	scanDone := m.scanDone
+	m.scanStop = nil
+	m.scanDone = nil
+	m.mu.Unlock()
+	if scanStop != nil {
+		close(scanStop)
+		<-scanDone
+	}
+	m.mu.Lock()
 	slots := make([]*slot, 0, len(m.slots))
 	for _, slot := range m.slots {
 		slots = append(slots, slot)
@@ -705,7 +746,7 @@ func (m *Manager) monitor(container string, slot *slot, gen uint64, stop <-chan 
 	}
 }
 
-func (m *Manager) restartLoop(container string, old *slot, oldGen uint64, talk []string, debug bool) {
+func (m *Manager) restartLoop(container string, old *slot, oldGen uint64, talk, own []string, debug bool) {
 	backoff := m.restartBackoff
 	if backoff <= 0 {
 		backoff = defaultRestartBackoff
@@ -737,8 +778,9 @@ func (m *Manager) restartLoop(container string, old *slot, oldGen uint64, talk [
 			dir:       old.dir,
 			socket:    old.socket,
 			talk:      append([]string(nil), talk...),
+			own:       append([]string(nil), own...),
 			debug:     debug,
-			policyKey: policyKey(talk, debug),
+			policyKey: policyKey(talk, own, debug),
 		}
 		if err := m.startSlotLocked(context.Background(), newSlot); err == nil {
 			m.slots[container] = newSlot
@@ -757,6 +799,111 @@ func (m *Manager) restartLoop(container string, old *slot, oldGen uint64, talk [
 			backoff *= 2
 			if backoff > maxRestartBackoff {
 				backoff = maxRestartBackoff
+			}
+		}
+	}
+}
+
+func (m *Manager) scanLoop(stop <-chan struct{}, done chan<- struct{}) {
+	defer close(done)
+	m.scanOnce()
+	ticker := time.NewTicker(m.scanPeriod)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			m.scanOnce()
+		}
+	}
+}
+
+// scanOnce reconciles isolated container snapshots and proxy directories:
+// existing isolated containers with dbus.mode=proxy get a managed proxy,
+// mode=none containers have proxy state removed, and snapshots/proxy dirs
+// for removed containers are cleaned up. It never removes a proxy for a
+// container that still exists.
+func (m *Manager) scanOnce() {
+	if m.containerState == nil {
+		return
+	}
+	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return
+	}
+	m.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	containersDir := m.env.ContainersDir()
+	processed := map[string]bool{}
+	if entries, err := os.ReadDir(containersDir); err == nil {
+		for _, entry := range entries {
+			if !entry.IsDir() {
+				continue
+			}
+			container := entry.Name()
+			if protocol.ValidateContainerName(container) != nil {
+				continue
+			}
+			processed[container] = true
+			snapPath := filepath.Join(containersDir, container, "profile.json")
+			snap, err := profile.LoadSnapshot(snapPath, container, m.env.RealHome)
+			if err != nil {
+				exists, _, stateErr := m.containerState(container)
+				if stateErr == nil && !exists {
+					m.Remove(container)
+					_ = os.RemoveAll(filepath.Join(containersDir, container))
+					continue
+				}
+				m.logger.Printf("dbus-proxy scan: load snapshot %s: %v", snapPath, err)
+				continue
+			}
+			exists, _, stateErr := m.containerState(container)
+			if stateErr != nil {
+				m.logger.Printf("dbus-proxy scan: container %q state: %v", container, stateErr)
+				continue
+			}
+			if !exists {
+				m.Remove(container)
+				_ = os.RemoveAll(filepath.Join(containersDir, container))
+				continue
+			}
+			if snap.Profile == profile.ProfileIsolated && snap.Isolated != nil &&
+				snap.Isolated.DBus.Mode == profile.DBusModeProxy {
+				if _, err := m.Ensure(ctx, container, snap.Isolated.DBus); err != nil {
+					m.logger.Printf("dbus-proxy scan: ensure %q: %v", container, err)
+				}
+			} else if snap.Profile == profile.ProfileIsolated {
+				// dbus.mode=none (or no proxy policy): remove any proxy
+				// state. Snapshot says the container has no proxy mount.
+				m.Remove(container)
+			}
+		}
+	} else if !os.IsNotExist(err) {
+		m.logger.Printf("dbus-proxy scan: read containers dir %s: %v", containersDir, err)
+	}
+
+	// Remove orphan proxy directories whose container no longer exists.
+	proxyRoot := filepath.Join(m.runtimeBase, "snap."+m.env.Instance, "dbus-proxy")
+	if entries, err := os.ReadDir(proxyRoot); err == nil {
+		for _, entry := range entries {
+			if !entry.IsDir() {
+				continue
+			}
+			container := entry.Name()
+			if protocol.ValidateContainerName(container) != nil || processed[container] {
+				continue
+			}
+			exists, _, stateErr := m.containerState(container)
+			if stateErr != nil {
+				continue
+			}
+			if !exists {
+				m.Remove(container)
+				_ = os.RemoveAll(filepath.Join(containersDir, container))
 			}
 		}
 	}

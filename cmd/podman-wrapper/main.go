@@ -18,22 +18,30 @@ func main() {
 	}
 }
 
-func run() error {
-	exe, err := os.Executable()
+func resolveEnv(getenv func(string) string, exe string) (snapenv.Env, error) {
+	env, err := snapenv.Resolve(getenv, exe)
 	if err != nil {
-		return fmt.Errorf("resolve executable: %w", err)
-	}
-	env, err := snapenv.Resolve(os.Getenv, exe)
-	if err != nil {
-		return err
+		return env, err
 	}
 	if env.App == "" {
-		env.App = os.Getenv(snapenv.AppEnvVar)
+		env.App = getenv(snapenv.AppEnvVar)
 	}
 	if env.App == "" {
 		env.App = "distrobox"
 	}
 	if err := env.Validate(); err != nil {
+		return env, err
+	}
+	return env, nil
+}
+
+func run() error {
+	exe, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("resolve executable: %w", err)
+	}
+	env, err := resolveEnv(os.Getenv, exe)
+	if err != nil {
 		return err
 	}
 	if _, err := snapenv.Provision(env); err != nil {

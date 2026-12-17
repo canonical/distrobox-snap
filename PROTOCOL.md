@@ -231,6 +231,20 @@ and client-supplied values are unchanged; the client never names an image,
 seed path or command, and a first-run import is covered by the client's
 `StartTimeout`.
 
+### Filtered D-Bus proxy lifecycle (isolated containers)
+
+The toolbox wire protocol is unchanged. For isolated containers whose
+profile snapshot uses `dbus.mode=proxy`, `toolboxd` owns the per-container
+`xdg-dbus-proxy` lifecycle, including scanning isolated snapshots to ensure a
+proxy for CLI-created containers and cleaning per-container profile/proxy
+state after container removal. Containers see only
+`/run/user/<uid>/toolbox-dbus/bus` (never the host session bus or system
+bus); the proxy policy is profile-controlled (`allow`/`--talk`, opt-in
+`own`/`--own`) and never client-controlled. The CLI `distrobox enter`
+wrapper waits briefly for the per-container proxy socket to accept
+connections before launching upstream enter; this does not add or change
+any protocol message or client-supplied command/socket scope.
+
 ### Half-close and EOF
 
 - Client `EOF` means the client will send no more stdin data. The server

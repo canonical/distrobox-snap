@@ -6,8 +6,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/canonical/distrobox-snap/internal/isolated"
 	"github.com/canonical/distrobox-snap/internal/profile"
@@ -248,4 +250,124 @@ func RunIsolatedCreate(ctx context.Context, env snapenv.Env, baseEnv []string, r
 	}
 	fmt.Printf("Distrobox '%s' successfully created (isolated profile).\nTo enter, run:\n\ndistrobox enter %s\n\n", req.Name, req.Name)
 	return nil
+}
+
+// EnterTarget extracts the container name from distrobox enter arguments
+// without changing the arguments passed to the upstream binary. It handles
+// --name/-n (space or = form) and the first positional container name.
+func EnterTarget(args []string, defaultName string) (string, bool) {
+	name := ""
+	positional := ""
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			break
+		}
+		switch {
+		case arg == "--name" || arg == "-n":
+			if i+1 >= len(args) {
+				return "", false
+			}
+			name = args[i+1]
+			i++
+		case strings.HasPrefix(arg, "--name="):
+			name = strings.TrimPrefix(arg, "--name=")
+		case strings.HasPrefix(arg, "-n="):
+			name = strings.TrimPrefix(arg, "-n=")
+		case arg == "--additional-flags" || arg == "-a":
+			if i+1 >= len(args) {
+				return "", false
+			}
+			i++
+		case strings.HasPrefix(arg, "--additional-flags=") || strings.HasPrefix(arg, "-a="):
+		case strings.HasPrefix(arg, "-"):
+			// Boolean enter flags (--exec, --dry-run, --clean-path, --yes,
+			// --no-tty, --no-workdir, --verbose, ...). Unknown flags are left
+			// for upstream to validate.
+		default:
+			if positional == "" {
+				positional = arg
+			}
+		}
+		if positional != "" && name != "" {
+			break
+		}
+	}
+	chosen := name
+	if chosen == "" {
+		chosen = positional
+	}
+	if chosen == "" {
+		chosen = defaultName
+	}
+	if protocol.ValidateContainerName(chosen) != nil {
+		return "", false
+	}
+	return chosen, true
+}
+
+// WaitForProxySocket waits until socketPath accepts Unix socket connections
+// (meaning xdg-dbus-proxy has written its readiness byte and is listening).
+func WaitForProxySocket(ctx context.Context, socketPath string, timeout, poll time.Duration) error {
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	if poll <= 0 {
+		poll = 50 * time.Millisecond
+	}
+	deadline := time.Now().Add(timeout)
+	var lastErr error
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		conn, err := net.DialTimeout("unix", socketPath, 100*time.Millisecond)
+		if err == nil {
+			_ = conn.Close()
+			return nil
+		}
+		lastErr = err
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("timed out after %s waiting for isolated D-Bus proxy socket %s: %w", timeout, socketPath, lastErr)
+		}
+		timer := time.NewTimer(poll)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+// WaitForDBusProxy waits briefly for the per-container proxy socket when an
+// isolated container snapshot uses dbus.mode=proxy. It is a no-op for classic
+// containers, missing snapshots, and dbus.mode=none. runtimeBase defaults to
+// /run/user/<uid> derived from the current uid.
+func WaitForDBusProxy(ctx context.Context, env snapenv.Env, container, runtimeBase string, timeout time.Duration) error {
+	if err := protocol.ValidateContainerName(container); err != nil {
+		return nil
+	}
+	snapPath, err := env.ContainerProfilePath(container)
+	if err != nil {
+		return nil
+	}
+	snap, err := profile.LoadSnapshot(snapPath, container, env.RealHome)
+	if err != nil {
+		// Classic containers have no snapshot; a corrupt snapshot is left for
+		// upstream/toolboxd diagnostics rather than blocking CLI enter.
+		return nil
+	}
+	if snap.Profile != profile.ProfileIsolated || snap.Isolated == nil ||
+		snap.Isolated.DBus.Mode != profile.DBusModeProxy {
+		return nil
+	}
+	if runtimeBase == "" {
+		runtimeBase = snapenv.HostRuntimeDir(os.Getuid())
+	}
+	socketPath, err := env.DBusProxySocketPathIn(runtimeBase, container)
+	if err != nil {
+		return err
+	}
+	return WaitForProxySocket(ctx, socketPath, timeout, 50*time.Millisecond)
 }

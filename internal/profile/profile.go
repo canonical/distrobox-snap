@@ -44,7 +44,7 @@ var (
 )
 
 // defaultDBusTalkAllowlist is the default filtered-proxy talk policy for
-// isolated containers (Flatpak-style --talk rules; no --own).
+// isolated containers (Flatpak-style --talk rules; --own is opt-in).
 var defaultDBusTalkAllowlist = []string{
 	"org.freedesktop.Notifications",
 	"org.gtk.Notifications",
@@ -68,6 +68,8 @@ var forbiddenDBusNames = []string{
 	"ca.desrt.dconf",
 	"org.a11y",
 	"org.freedesktop.a11y",
+	"org.freedesktop.atspi",
+	"org.atspi",
 	"org.gnome.Shell",
 	"org.gnome.SessionManager",
 	"com.canonical",
@@ -182,19 +184,20 @@ type DevicesProfile struct {
 }
 
 // DBusProfile is the filtered D-Bus proxy policy for isolated containers.
-// Allow is the --talk allowlist passed to xdg-dbus-proxy; Own is reserved
-// for future name ownership policy and must remain empty (no --own is
-// emitted). The proxy always connects only to the host session bus; system
-// bus or direct host-bus modes are not supported.
+// Allow is the --talk allowlist passed to xdg-dbus-proxy; Own is the opt-in
+// --own allowlist (empty by default, no --own emitted unless configured).
+// The proxy always connects only to the host session bus; system bus or
+// direct host-bus modes are not supported.
 type DBusProfile struct {
 	Mode  string   `json:"mode"`
 	Allow []string `json:"allow"`
 	Own   []string `json:"own"`
 }
 
-// UnmarshalJSON accepts both the canonical "allow" key and the "talk" alias
-// from Flatpak-style terminology, and rejects unknown keys. Omitted fields
-// keep the prefilled default values.
+// UnmarshalJSON accepts the canonical "allow"/"own" keys, the "talk" alias
+// from Flatpak-style terminology, and the nested "proxy" object form
+// (dbus.proxy.own / dbus.proxy.talk), and rejects unknown keys. Omitted
+// fields keep the prefilled default values.
 func (d *DBusProfile) UnmarshalJSON(data []byte) error {
 	var raw map[string]json.RawMessage
 	if err := json.Unmarshal(data, &raw); err != nil {
@@ -202,7 +205,7 @@ func (d *DBusProfile) UnmarshalJSON(data []byte) error {
 	}
 	for key := range raw {
 		switch key {
-		case "mode", "allow", "talk", "own":
+		case "mode", "allow", "talk", "own", "proxy":
 		default:
 			return fmt.Errorf("unknown dbus profile field %q", key)
 		}
@@ -214,8 +217,36 @@ func (d *DBusProfile) UnmarshalJSON(data []byte) error {
 	}
 	allowRaw, hasAllow := raw["allow"]
 	talkRaw, hasTalk := raw["talk"]
+	ownRaw, hasOwn := raw["own"]
+	var nestedAllow, nestedTalk, nestedOwn json.RawMessage
+	hasNestedAllow, hasNestedTalk, hasNestedOwn := false, false, false
+	if rawProxy, ok := raw["proxy"]; ok {
+		var proxyMap map[string]json.RawMessage
+		if err := json.Unmarshal(rawProxy, &proxyMap); err != nil {
+			return fmt.Errorf("dbus proxy policy must be an object: %w", err)
+		}
+		for key := range proxyMap {
+			switch key {
+			case "allow", "talk", "own":
+			default:
+				return fmt.Errorf("unknown dbus proxy policy field %q", key)
+			}
+		}
+		nestedAllow, hasNestedAllow = proxyMap["allow"]
+		nestedTalk, hasNestedTalk = proxyMap["talk"]
+		nestedOwn, hasNestedOwn = proxyMap["own"]
+	}
 	if hasAllow && hasTalk {
 		return errors.New("dbus profile cannot set both allow and talk")
+	}
+	if (hasAllow || hasTalk) && (hasNestedAllow || hasNestedTalk) {
+		return errors.New("dbus profile cannot set both top-level and proxy talk policy")
+	}
+	if hasNestedAllow && hasNestedTalk {
+		return errors.New("dbus proxy policy cannot set both allow and talk")
+	}
+	if hasOwn && hasNestedOwn {
+		return errors.New("dbus profile cannot set both top-level and proxy own policy")
 	}
 	if hasAllow {
 		if err := json.Unmarshal(allowRaw, &d.Allow); err != nil {
@@ -225,9 +256,21 @@ func (d *DBusProfile) UnmarshalJSON(data []byte) error {
 		if err := json.Unmarshal(talkRaw, &d.Allow); err != nil {
 			return err
 		}
+	} else if hasNestedAllow {
+		if err := json.Unmarshal(nestedAllow, &d.Allow); err != nil {
+			return err
+		}
+	} else if hasNestedTalk {
+		if err := json.Unmarshal(nestedTalk, &d.Allow); err != nil {
+			return err
+		}
 	}
-	if rawOwn, ok := raw["own"]; ok {
-		if err := json.Unmarshal(rawOwn, &d.Own); err != nil {
+	if hasOwn {
+		if err := json.Unmarshal(ownRaw, &d.Own); err != nil {
+			return err
+		}
+	} else if hasNestedOwn {
+		if err := json.Unmarshal(nestedOwn, &d.Own); err != nil {
 			return err
 		}
 	}

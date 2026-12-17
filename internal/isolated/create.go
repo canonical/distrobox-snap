@@ -229,6 +229,7 @@ func BuildCreateArgs(spec CreateSpec) ([]string, error) {
 		args = append(args, "--env", "DBUS_SESSION_BUS_ADDRESS="+snapenv.DBusContainerBusAddress(spec.User.UID))
 	}
 	args = append(args,
+		"--env", "GSETTINGS_BACKEND=keyfile",
 		"--env", "TERMINFO_DIRS=/usr/share/terminfo",
 		"--volume", "/dev/null:/run/.distrobox.rootless:ro",
 		"--volume", "/dev/null:/run/.distrobox.isolated:ro",

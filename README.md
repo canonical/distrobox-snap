@@ -472,29 +472,48 @@ Defaults and validation:
   to `org.freedesktop.Notifications`, `org.gtk.Notifications`,
   `org.freedesktop.ScreenSaver`, `org.gnome.ScreenSaver`,
   `org.kde.StatusNotifierWatcher` and `org.mpris.MediaPlayer2.*` (a
-  `talk` JSON key is accepted as an alias). `own` defaults empty and no
-  `--own`/`--see` flags are ever emitted; name ownership is not enabled.
-  Policy names are validated (including `.*` suffix support) and deny
-  systemd1, the bus daemon/UpdateActivationEnvironment, secrets/keyring,
-  Flatpak, portals, dconf, a11y, gnome Shell/SessionManager,
-  com.canonical/io.snapcraft and common system-bus services.
+  `talk` JSON key is accepted as an alias). `own` is an opt-in `--own`
+  allowlist (default empty, so no `--own` and no `--see` is emitted by
+  default); the nested `dbus.proxy.own` JSON form is also accepted as
+  an alias. Policy names are validated (including `.*` suffix support)
+  and deny systemd1, the bus daemon/UpdateActivationEnvironment,
+  secrets/keyring, Flatpak, portals, dconf, a11y/at-spi, gnome
+  Shell/SessionManager, com.canonical/io.snapcraft and common system-bus
+  services. Enabling own lets the container take ownership of a bus
+  name (needed for GApplication single-instance names such as
+  `org.xfce.mousepad`), but introduces a session-bus name collision /
+  single-instance tradeoff: the first owner wins and the named service
+  is visible/ownable by the container; only opt in for trusted names, or
+  launch apps with `--disable-server` (for example
+  `mousepad --disable-server`) when not using own.
   In `proxy` mode `toolboxd` runs a per-container `xdg-dbus-proxy` at
   `/run/user/<uid>/snap.distrobox/dbus-proxy/<container>/bus` (0700
   directory, real host runtime base derived from `uid`), with exact flags
   `--fd=3 unix:path=/run/user/<uid>/bus <socket> --filter --talk=...`
-  (optional `--log` only when debug is enabled). A sync pipe carries the
-  readiness byte before container start/exec; closing it stops the proxy.
-  The proxy directory is bind-mounted read-only as a directory at
+  followed by opt-in `--own=...` entries (optional `--log` only when
+  debug is enabled). A sync pipe carries the readiness byte before
+  container start/exec; closing it stops the proxy. The proxy directory
+  is bind-mounted read-only as a directory at
   `/run/user/<uid>/toolbox-dbus` (verified socket connect works on a
   read-only bind, and directory binding keeps a recreated socket visible
   after restart), and containers receive
   `DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/toolbox-dbus/bus`.
   The host `/run/user/<uid>/bus` is never bound or passed through; the
-  generated login profile skips the classic host D-Bus default. The
-  proxy restarts on unexpected exit while the container is running,
-  stops/cleans on container removal and stops proxies on toolboxd exit
-  while preserving per-container directory inodes. In `none` mode no
+  generated login profile skips the classic host D-Bus default.
+  `toolboxd` reconciles all isolated container snapshots every 2s
+  (default): existing isolated containers with `mode=proxy` get a
+  managed proxy even when created through the CLI, `mode=none` has any
+  proxy state removed, and snapshots plus proxy directories for removed
+  containers are deleted promptly without removing a proxy for a
+  running container. `toolboxd` also restarts a proxy on unexpected exit
+  while the container runs and stops proxies on toolboxd exit while
+  preserving per-container directory inodes. CLI `distrobox enter`
+  waits up to 5s for the per-container proxy socket to accept
+  connections before launching upstream enter when the snapshot uses
+  `mode=proxy` (classic and `mode=none` skip the wait). In `none` mode no
   proxy, socket, mount or `DBUS_SESSION_BUS_ADDRESS` is provided.
+  Isolated containers also set `GSETTINGS_BACKEND=keyfile` (create and
+  exec env) to avoid any host dconf/D-Bus Settings backend.
 - `privileged` is always false; `true` is rejected by validation.
 
 Isolated containers are created directly with snap `podman create`:
@@ -524,12 +543,14 @@ session desktop variables, and feature variables rewritten to the
 container paths (`XDG_RUNTIME_DIR=/run/user/<uid>`, Wayland socket path,
 private `XAUTHORITY`, `PULSE_SERVER`, `PIPEWIRE_RUNTIME_DIR`, `DISPLAY`
 only when the bound X11 display matches, and in proxy mode
-`DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/toolbox-dbus/bus`).
-Host `DBUS_SESSION_BUS_ADDRESS`, `SSH_AUTH_SOCK`, systemd manager
-variables, arbitrary host environment and host secrets are never
-passed; the podman process itself runs with a minimal sanitized
-environment and the proxy process runs with only `PATH`, `LANG` and the
-staged library path. The direct exec preserves the
+`DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/<uid>/toolbox-dbus/bus`,
+and `GSETTINGS_BACKEND=keyfile`). Host `DBUS_SESSION_BUS_ADDRESS`,
+`SSH_AUTH_SOCK`, systemd manager variables, arbitrary host environment
+and host secrets are never passed; the podman process itself runs with a
+minimal sanitized environment (preserving `SNAP_REAL_HOME`/
+`SNAP_USER_COMMON` so the podman wrapper resolves the real snap user
+paths instead of nesting `HOME`) and the proxy process runs with only
+`PATH`, `LANG` and the staged library path. The direct exec preserves the
 exact container exit status (unlike upstream Distrobox v2's classic
 flattening to exit 1), and the existing PTY/toolbox-shell protocol is
 unchanged. Classic containers keep the existing
@@ -567,7 +588,11 @@ execute staged `$SNAP/usr/bin/xdg-dbus-proxy` under its strict profile,
 the proxy starts with the toolboxd slot host-bus policy, notifications
 and screen saver work through the proxy, forbidden names are denied, no
 host bus path is exposed in the container child, and the container can
-connect only to `/run/user/<uid>/toolbox-dbus/bus`.
+connect only to `/run/user/<uid>/toolbox-dbus/bus`. Lean follow-up live
+checks: first auto-create without the HOME workaround, PTY retest after
+the snapd ptmx rule update, CLI proxy start and snapshot/proxy cleanup
+after CLI rm, and `mousepad` both with opt-in `dbus.proxy.own`
+(`org.xfce.mousepad`) and without own using `--disable-server`.
 
 ## Build and tests
 
@@ -844,9 +869,13 @@ and feature rewrites, setup-log waiting and error surfacing, exact exit
 status, backend routing by labels/legacy classic fallback and isolated
 auto-create under seed-import lock, CLI profile parsing/classic labels,
 a snap patch reconstruction/apply/static guard test, D-Bus profile
-defaults/forbidden-name validation, proxy argv/readiness/restart/cleanup
-lifecycle, real `xdg-dbus-proxy` readiness/connect when available, and
-isolated create/exec proxy mount/env with no host bus pass-through.
+defaults/forbidden-name validation and opt-in `proxy.own`, proxy
+argv/readiness/restart/cleanup lifecycle, proxy scanner ensure/cleanup
+for CLI-created and removed containers, CLI enter target parsing and
+proxy-socket readiness waits, real `xdg-dbus-proxy` readiness/connect
+when available, isolated podman env resolution preserving real snap
+paths, GSETTINGS keyfile env, and isolated create/exec proxy mount/env
+with no host bus pass-through.
 
 ## Not covered (V3 remaining)
 

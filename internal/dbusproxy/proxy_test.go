@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -85,17 +86,32 @@ func TestBuildProxyArgsExactDefaultsAndNoOwnOrSee(t *testing.T) {
 	if !strings.Contains(strings.Join(debug, " "), "--filter --log") {
 		t.Fatalf("debug args missing --log: %v", debug)
 	}
+	// Opt-in --own emits --own entries after --talk rules; forbidden names
+	// are still rejected.
+	withOwn, err := BuildProxyArgs("/usr/bin/xdg-dbus-proxy", "unix:path=/run/user/1000/bus", "/tmp/bus", talk, []string{"org.xfce.mousepad"}, 3, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(withOwn, " "), "--own=org.xfce.mousepad") || !strings.Contains(strings.Join(withOwn, " "), "--talk=org.freedesktop.Notifications") {
+		t.Fatalf("opt-in own args = %v", withOwn)
+	}
 	for _, tg := range []struct {
 		name string
 		talk []string
 		own  []string
 	}{
-		{"own rejected", talk, []string{"org.example.Own"}},
+		{"forbidden own systemd1", talk, []string{"org.freedesktop.systemd1"}},
+		{"forbidden own secrets", talk, []string{"org.freedesktop.secrets"}},
+		{"forbidden own portal", talk, []string{"org.freedesktop.portal.Desktop"}},
+		{"forbidden own dconf", talk, []string{"ca.desrt.dconf"}},
+		{"forbidden own atspi", talk, []string{"org.a11y.atspi.Registry"}},
+		{"forbidden own shell", talk, []string{"org.gnome.Shell"}},
 		{"forbidden talk", []string{"org.freedesktop.systemd1"}, nil},
 		{"forbidden wildcard", []string{"org.freedesktop.*"}, nil},
 		{"forbidden portal", []string{"org.freedesktop.portal.Desktop"}, nil},
 		{"forbidden secrets", []string{"org.freedesktop.secrets"}, nil},
 		{"duplicate talk", []string{"org.freedesktop.Notifications", "org.freedesktop.Notifications"}, nil},
+		{"duplicate own", talk, []string{"org.xfce.mousepad", "org.xfce.mousepad"}},
 	} {
 		if _, err := BuildProxyArgs("/usr/bin/xdg-dbus-proxy", "unix:path=/run/user/1000/bus", "/tmp/bus", tg.talk, tg.own, 3, false); err == nil {
 			t.Errorf("%s: BuildProxyArgs succeeded", tg.name)
@@ -423,7 +439,9 @@ func TestManagerModeNoneAndRemoveCleanup(t *testing.T) {
 		defer state.Unlock()
 		return state.exists, state.exists, nil
 	})
-	socket, err := m.Ensure(context.Background(), "ubuntu", profile.DefaultIsolated().DBus)
+	dbus := profile.DefaultIsolated().DBus
+	dbus.Own = []string{"org.example.TestOwn"}
+	socket, err := m.Ensure(context.Background(), "ubuntu", dbus)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -466,7 +484,9 @@ func TestManagerStopKillsUnresponsiveProxyAfterTimeout(t *testing.T) {
 	script := makeFakeProxy(t, "normal", "", "")
 	m := testManager(t, script, filepath.Join(root, "rt"), nil)
 	m.stopTimeout = 50 * time.Millisecond
-	socket, err := m.Ensure(context.Background(), "ubuntu", profile.DefaultIsolated().DBus)
+	dbus := profile.DefaultIsolated().DBus
+	dbus.Own = []string{"org.example.TestOwn"}
+	socket, err := m.Ensure(context.Background(), "ubuntu", dbus)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -530,7 +550,9 @@ func TestRealXDGDbusProxyReadinessAndConnect(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.Close()
-	socket, err := m.Ensure(context.Background(), "ubuntu", profile.DefaultIsolated().DBus)
+	dbus := profile.DefaultIsolated().DBus
+	dbus.Own = []string{"org.example.TestOwn"}
+	socket, err := m.Ensure(context.Background(), "ubuntu", dbus)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -553,5 +575,164 @@ func TestRealXDGDbusProxyReadinessAndConnect(t *testing.T) {
 	}
 	if _, err := os.Lstat(socket); !os.IsNotExist(err) {
 		t.Fatalf("real proxy socket still exists after Close: %v", err)
+	}
+}
+
+func TestManagerScannerEnsuresProxyAndCleansRemovedContainer(t *testing.T) {
+	root := shortTempDir(t)
+	userCommon := filepath.Join(root, "common")
+	env := snapenv.Env{
+		SnapName: "distrobox", Instance: "distrobox", SnapRoot: "/snap/distrobox/x1",
+		UserCommon: userCommon, RealHome: root,
+	}
+	p := profile.DefaultIsolated()
+	p.Devices.GPU = false
+	p.Display.Wayland = false
+	p.Audio.PipeWire = false
+	p.Audio.Pulse = false
+	p.DBus.Mode = profile.DBusModeProxy
+	rt := profile.Runtime{UID: 1000, User: "alice", UserHome: "/home/alice", HostHome: root}
+	snap := profile.NewIsolatedSnapshot("box", "img:1", p, rt)
+	snapPath := filepath.Join(userCommon, "containers", "box", "profile.json")
+	if err := profile.SaveSnapshot(snapPath, snap); err != nil {
+		t.Fatal(err)
+	}
+	runtimeBase := filepath.Join(root, "rt")
+	var exists atomic.Bool
+	exists.Store(true)
+	script := makeFakeProxy(t, "normal", filepath.Join(root, "args.log"), "")
+	m, err := NewManager(Config{
+		Env: env, UID: 1000, Binary: script, RuntimeBase: runtimeBase,
+		ReadyTimeout: 500 * time.Millisecond, StopTimeout: 300 * time.Millisecond,
+		MonitorInterval: -1, ScanInterval: 20 * time.Millisecond,
+		ContainerState: func(string) (bool, bool, error) {
+			return exists.Load(), exists.Load(), nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	socket, _ := m.SocketPath("box")
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if _, err := os.Lstat(socket); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("scanner did not ensure proxy socket %s", socket)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	// Existing running container: scanner must not remove the proxy or snapshot.
+	time.Sleep(100 * time.Millisecond)
+	if _, err := os.Lstat(socket); err != nil {
+		t.Fatalf("scanner removed proxy for running container: %v", err)
+	}
+	if _, err := os.Lstat(snapPath); err != nil {
+		t.Fatalf("scanner removed snapshot for running container: %v", err)
+	}
+	// Remove container: scanner must stop/remove proxy dir and profile snapshot.
+	exists.Store(false)
+	deadline = time.Now().Add(3 * time.Second)
+	for {
+		_, snapErr := os.Lstat(snapPath)
+		_, dirErr := os.Lstat(filepath.Join(runtimeBase, "snap.distrobox", "dbus-proxy", "box"))
+		_, sockErr := os.Lstat(socket)
+		if os.IsNotExist(snapErr) && os.IsNotExist(dirErr) && os.IsNotExist(sockErr) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("scanner cleanup incomplete: snap=%v dir=%v sock=%v", snapErr, dirErr, sockErr)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestManagerScannerRemovesProxyForModeNoneButKeepsSnapshot(t *testing.T) {
+	root := shortTempDir(t)
+	userCommon := filepath.Join(root, "common")
+	env := snapenv.Env{
+		SnapName: "distrobox", Instance: "distrobox", SnapRoot: "/snap/distrobox/x1",
+		UserCommon: userCommon, RealHome: root,
+	}
+	p := profile.DefaultIsolated()
+	p.Devices.GPU = false
+	p.Display.Wayland = false
+	p.Audio.PipeWire = false
+	p.Audio.Pulse = false
+	p.DBus.Mode = profile.DBusModeNone
+	rt := profile.Runtime{UID: 1000, User: "alice", UserHome: "/home/alice", HostHome: root}
+	snapPath := filepath.Join(userCommon, "containers", "box", "profile.json")
+	if err := profile.SaveSnapshot(snapPath, profile.NewIsolatedSnapshot("box", "img:1", p, rt)); err != nil {
+		t.Fatal(err)
+	}
+	runtimeBase := filepath.Join(root, "rt")
+	script := makeFakeProxy(t, "normal", filepath.Join(root, "args.log"), "")
+	m, err := NewManager(Config{
+		Env: env, UID: 1000, Binary: script, RuntimeBase: runtimeBase,
+		ReadyTimeout: 500 * time.Millisecond, StopTimeout: 300 * time.Millisecond,
+		MonitorInterval: -1, ScanInterval: 20 * time.Millisecond,
+		ContainerState: func(string) (bool, bool, error) { return true, false, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	// Pre-create stale proxy dir; scanner should remove it and not start a proxy.
+	dir := filepath.Join(runtimeBase, "snap.distrobox", "dbus-proxy", "box")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if _, err := os.Stat(dir); os.IsNotExist(err) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("scanner did not remove proxy dir for dbus.mode=none")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if _, err := os.Stat(snapPath); err != nil {
+		t.Fatalf("scanner removed mode=none snapshot: %v", err)
+	}
+}
+
+func TestManagerOwnOptInArgvAndPolicyRestart(t *testing.T) {
+	root := shortTempDir(t)
+	logPath := filepath.Join(root, "args.log")
+	script := makeFakeProxy(t, "normal", logPath, "")
+	m := testManager(t, script, filepath.Join(root, "rt"), nil)
+	dbus := profile.DefaultIsolated().DBus
+	dbus.Own = []string{"org.xfce.mousepad"}
+	socket, err := m.Ensure(context.Background(), "box", dbus)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		data, _ := os.ReadFile(logPath)
+		if strings.Contains(string(data), "--own=org.xfce.mousepad") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("proxy args missing --own: %s", data)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	// Changing own policy restarts the proxy with the new flags.
+	dbus.Own = []string{"org.xfce.mousepad", "org.example.Other"}
+	if _, err := m.Ensure(context.Background(), "box", dbus); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(socket); err != nil {
+		t.Fatalf("proxy socket missing after policy change: %v", err)
+	}
+	// Forbidden own names are rejected.
+	bad := dbus
+	bad.Own = []string{"org.freedesktop.systemd1"}
+	if _, err := m.Ensure(context.Background(), "box", bad); err == nil {
+		t.Fatal("Ensure accepted forbidden own name")
 	}
 }
