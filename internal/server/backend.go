@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/canonical/distrobox-snap/internal/protocol"
-	"github.com/canonical/distrobox-snap/internal/seedimport"
 )
 
 // DefaultToolboxImage is the local OCI image used to auto-create the fixed
@@ -84,12 +83,20 @@ func (execCommandRunner) Run(ctx context.Context, argv []string, env []string) (
 // DistroboxBackend ensures the configured container exists and then runs
 // "distrobox enter <container>" through the snap's wrapper/environment.
 //
+// SeedImageEnsurer asks the socket-activated seed-import service to ensure
+// the fixed offline image is present. Implementations must only accept the
+// fixed image/container scope and return nil for imported/skipped outcomes.
+type SeedImageEnsurer interface {
+	Ensure(ctx context.Context, image, container string) error
+}
+
 // When the container is missing, it is created from Image (default
 // DefaultToolboxImage) under an in-process mutex and an optional file lock.
-// If SeedImporter is configured for the default image, it first verifies and
-// imports the read-only offline seed under the same lock; it skips without
-// touching the seed when the image already exists. There is no network pull
-// path: a missing image/seed is an error.
+// If SeedImporter is configured for the default image, it first calls the
+// same-snap socket-activated seed-import service under the same lock; the
+// service checks image/container existence first and skips without touching
+// the seed when the image already exists. There is no network pull path: a
+// missing image/seed is an error.
 type DistroboxBackend struct {
 	// Binary is the distrobox wrapper/executable path; empty means
 	// "distrobox".
@@ -115,20 +122,11 @@ type DistroboxBackend struct {
 	// Runner executes helper commands; nil uses os/exec.
 	Runner CommandRunner
 	// SeedImporter, when non-nil and Image is the default offline image,
-	// ensures the seed image is imported under the existing auto-create
-	// lock before the image existence/create checks.
-	SeedImporter *seedimport.Importer
+	// calls the socket-activated seed-import service under the existing
+	// auto-create lock before the image existence/create checks.
+	SeedImporter SeedImageEnsurer
 	// CreateTimeout bounds each helper command. Default 5 minutes.
 	CreateTimeout time.Duration
-}
-
-type seedImportRunner struct {
-	runner CommandRunner
-}
-
-func (a seedImportRunner) Run(ctx context.Context, argv []string, env []string) (seedimport.Result, error) {
-	res, err := a.runner.Run(ctx, argv, env)
-	return seedimport.Result{Stdout: res.Stdout, Stderr: res.Stderr, ExitCode: res.ExitCode}, err
 }
 
 // autoCreateMu serializes auto-create across DistroboxBackend values in this
@@ -223,12 +221,13 @@ func (b DistroboxBackend) ensureContainer(container string, env []string) error 
 		return fmt.Errorf("check container %q: podman exit %d: %s", container, res.ExitCode, commandOutput(res))
 	}
 
-	// Import the read-only offline seed into the per-user storage if the
-	// default image is missing. The helper skips immediately when the image
-	// already exists (without touching the seed) and uses its own per-user
-	// flock; this whole path is already under the auto-create lock above.
+	// Ask the short-lived socket-activated seed-import user service to make
+	// the fixed offline image available. The service checks container/image
+	// existence first (skipping without touching the seed), copies and
+	// verifies the seed payload outside the content mount, and uses its own
+	// per-user flock; this whole path is under the auto-create lock above.
 	if b.SeedImporter != nil && image == DefaultToolboxImage {
-		if _, err := b.SeedImporter.Ensure(ctx, seedImportRunner{runner: runner}, podman, env, image); err != nil {
+		if err := b.SeedImporter.Ensure(ctx, image, container); err != nil {
 			return fmt.Errorf("prepare offline toolbox image %q: %w", image, err)
 		}
 	}

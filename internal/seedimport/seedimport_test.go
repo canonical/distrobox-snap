@@ -250,6 +250,8 @@ func TestEnsureImportsWithFixedOCIArgv(t *testing.T) {
 	imageExists := false
 	var pullArgv []string
 	var pullEnv []string
+	var pullOCI string
+	var pullTempDir string
 	runner := &fakeRunner{run: func(ctx context.Context, argv []string, env []string) (Result, error) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -262,6 +264,27 @@ func TestEnsureImportsWithFixedOCIArgv(t *testing.T) {
 		case len(argv) >= 2 && argv[1] == "pull":
 			pullArgv = append([]string(nil), argv...)
 			pullEnv = append([]string(nil), env...)
+			if len(argv) != 3 || !strings.HasPrefix(argv[2], "oci:") || !strings.HasSuffix(argv[2], ":"+DefaultImage) {
+				t.Fatalf("unexpected pull argv %q", argv)
+			}
+			pullOCI = strings.TrimSuffix(strings.TrimPrefix(argv[2], "oci:"), ":"+DefaultImage)
+			pullTempDir = filepath.Dir(pullOCI)
+			// The copy exists during pull and is outside the seed mount.
+			if !strings.HasPrefix(filepath.Base(pullTempDir), tempDirPrefix) {
+				t.Fatalf("temp dir %q lacks %q prefix", pullTempDir, tempDirPrefix)
+			}
+			if pullTempDir == seed || strings.HasPrefix(pullTempDir, seed+string(filepath.Separator)) {
+				t.Fatalf("pull path %q is inside the seed", pullTempDir)
+			}
+			for _, rel := range []string{"oci/oci-layout", "oci/index.json", "oci/blobs/sha256/" + strings.Repeat("a", 64)} {
+				if _, err := os.Stat(filepath.Join(pullTempDir, filepath.FromSlash(rel))); err != nil {
+					t.Fatalf("temporary copy missing %s: %v", rel, err)
+				}
+			}
+			if _, err := os.Stat(filepath.Join(pullTempDir, "manifest.txt")); !os.IsNotExist(err) {
+				t.Fatalf("temporary copy unexpectedly includes non-OCI file: %v", err)
+			}
+			assertNoOpenSeedHandles(t, seed)
 			imageExists = true
 			return Result{ExitCode: 0}, nil
 		default:
@@ -280,9 +303,12 @@ func TestEnsureImportsWithFixedOCIArgv(t *testing.T) {
 	if !out.Imported || out.Skipped || out.VerifiedFiles != entries {
 		t.Fatalf("outcome = %+v", out)
 	}
-	wantArgv := []string{"podman-wrapper", "pull", "oci:" + filepath.Join(seed, "oci") + ":" + DefaultImage}
+	wantArgv := []string{"podman-wrapper", "pull", "oci:" + pullOCI + ":" + DefaultImage}
 	if strings.Join(pullArgv, " ") != strings.Join(wantArgv, " ") {
 		t.Fatalf("pull argv = %q, want %q", pullArgv, wantArgv)
+	}
+	if filepath.Dir(pullTempDir) != lockDir {
+		t.Fatalf("pull temp dir %q is not beside lock %q", pullTempDir, lockPath)
 	}
 	if strings.Join(pullEnv, "\n") != strings.Join(env, "\n") {
 		t.Fatalf("pull env = %q, want %q", pullEnv, env)
@@ -294,12 +320,126 @@ func TestEnsureImportsWithFixedOCIArgv(t *testing.T) {
 	if _, err := os.Stat(incompleteMarkerPath(lockPath)); !os.IsNotExist(err) {
 		t.Fatalf("incomplete marker left behind: %v", err)
 	}
+	if _, err := os.Stat(pullTempDir); !os.IsNotExist(err) {
+		t.Fatalf("temporary seed copy left behind: %v", err)
+	}
 	entriesDir, err := os.ReadDir(lockDir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(entriesDir) != 1 || entriesDir[0].Name() != "seed-import.lock" {
 		t.Fatalf("unexpected files in lock dir: %v", entriesDir)
+	}
+}
+
+func assertNoOpenSeedHandles(t *testing.T, seed string) {
+	t.Helper()
+	fds, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Skip("/proc/self/fd unavailable")
+	}
+	prefix, err := filepath.Abs(seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, fd := range fds {
+		target, err := os.Readlink(filepath.Join("/proc/self/fd", fd.Name()))
+		if err != nil {
+			continue
+		}
+		if target == prefix || strings.HasPrefix(target, prefix+string(filepath.Separator)) {
+			t.Fatalf("open file handle to seed remains: %s -> %s", fd.Name(), target)
+		}
+	}
+}
+
+func TestEnsureSkipsWhenContainerExistsWithoutSeedOrLock(t *testing.T) {
+	runner := &fakeRunner{run: func(ctx context.Context, argv []string, env []string) (Result, error) {
+		if strings.Join(argv, " ") != "podman container exists ubuntu" {
+			t.Fatalf("unexpected command %q", argv)
+		}
+		return Result{ExitCode: 0}, nil
+	}}
+	missingSeed := filepath.Join(t.TempDir(), "not-mounted")
+	lockDir := filepath.Join(t.TempDir(), "never-created")
+	imp := &Importer{
+		SeedDir:   missingSeed,
+		LockPath:  filepath.Join(lockDir, "seed-import.lock"),
+		Container: DefaultContainer,
+	}
+	out, err := imp.Ensure(context.Background(), runner, "podman", nil, DefaultImage)
+	if err != nil {
+		t.Fatalf("Ensure: %v", err)
+	}
+	if !out.Skipped || out.Imported {
+		t.Fatalf("outcome = %+v", out)
+	}
+	if calls := runner.recorded(); len(calls) != 1 {
+		t.Fatalf("calls = %q, want only container exists", calls)
+	}
+	if _, err := os.Stat(lockDir); !os.IsNotExist(err) {
+		t.Fatalf("lock dir created despite skip: %v", err)
+	}
+}
+
+func TestEnsureCleansStaleTempDirsAndTempOnError(t *testing.T) {
+	seed, _ := writeTestSeed(t, nil)
+	lockDir := t.TempDir()
+	lockPath := filepath.Join(lockDir, "seed-import.lock")
+	stale := filepath.Join(lockDir, tempDirPrefix+"stale")
+	if err := os.MkdirAll(filepath.Join(stale, "oci"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stale, "oci", "junk"), []byte("junk"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var pullTemp string
+	imageExists := false
+	runner := &fakeRunner{run: func(ctx context.Context, argv []string, env []string) (Result, error) {
+		switch {
+		case len(argv) >= 3 && argv[1] == "image" && argv[2] == "exists":
+			if imageExists {
+				return Result{ExitCode: 0}, nil
+			}
+			return Result{ExitCode: 1}, nil
+		case len(argv) >= 2 && argv[1] == "pull":
+			ref := strings.TrimSuffix(strings.TrimPrefix(argv[2], "oci:"), ":"+DefaultImage)
+			pullTemp = filepath.Dir(ref)
+			if _, err := os.Stat(stale); !os.IsNotExist(err) {
+				t.Fatalf("stale temp dir was not removed: %v", err)
+			}
+			return Result{ExitCode: 1, Stderr: "injected failure"}, nil
+		default:
+			t.Fatalf("unexpected command %q", argv)
+			return Result{}, nil
+		}
+	}}
+	imp := &Importer{SeedDir: seed, LockPath: lockPath}
+	if _, err := imp.Ensure(context.Background(), runner, "podman", nil, DefaultImage); err == nil {
+		t.Fatal("Ensure succeeded despite injected pull failure")
+	}
+	if _, err := os.Stat(pullTemp); !os.IsNotExist(err) {
+		t.Fatalf("temporary copy left after pull failure: %v", err)
+	}
+	if _, err := os.Stat(incompleteMarkerPath(lockPath)); !os.IsNotExist(err) {
+		t.Fatalf("incomplete marker left after cleanup: %v", err)
+	}
+}
+
+func TestCopyOCIPayloadRechecksChecksum(t *testing.T) {
+	seed, _ := writeTestSeed(t, nil)
+	verified, err := verifySeed(seed)
+	if err != nil {
+		t.Fatalf("verifySeed: %v", err)
+	}
+	blob := filepath.Join(seed, "oci", "blobs", "sha256", strings.Repeat("a", 64))
+	if err := os.WriteFile(blob, []byte("tampered-after-verify"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dst := t.TempDir()
+	err = copyOCIPayload(verified, seed, dst)
+	if err == nil || !strings.Contains(err.Error(), "checksum mismatch while copying") {
+		t.Fatalf("copyOCIPayload error = %v, want checksum mismatch", err)
 	}
 }
 

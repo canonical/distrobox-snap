@@ -185,14 +185,22 @@ waiting for `Started`, because the server may auto-create the default
 container before spawning the PTY session.
 
 Before auto-creating the fixed default container, the `toolboxd` distrobox
-backend runs the seed import helper under its existing auto-create lock. The
-helper checks local image existence first (skipping without reading the seed
-when the image already exists), verifies `SHA256SUMS` and the OCI layout under
-`$SNAP/seed`, serializes imports with a per-user flock, and imports offline
-with the fixed local OCI transport pull command. The protocol messages and
-client-supplied values are unchanged; the client never names an image, seed
-path or command, and a first-run import is covered by the client's
-`StartTimeout`.
+backend calls the short-lived socket-activated `seed-import` user service over
+the same-snap Unix socket `$XDG_RUNTIME_DIR/seed-import.sock` (mode `0600`,
+owned by snapd's `snap.distrobox.seed-import.seed-import-socket.socket` unit)
+under its existing auto-create lock. Each connection is handled by a fresh
+`seed-import` process that accepts one request and exits. Its private RPC
+(version 1, one bounded newline-delimited JSON request/response of at most
+4 KiB) carries only the fixed image `localhost/ubuntu-toolbox:26.04` and fixed
+container `ubuntu`, validates the peer UID with `SO_PEERCRED`, and rejects
+any other scope. The service checks container/image existence first (skipping
+without reading the seed when already present), verifies `SHA256SUMS` and the
+OCI layout under `$SNAP/seed`, serializes imports with a per-user flock,
+copies the verified OCI payload to a private temporary directory under
+`$SNAP_USER_COMMON` and closes all seed handles before running the fixed local
+OCI transport pull command. The toolbox protocol messages and client-supplied
+values are unchanged; the client never names an image, seed path or command,
+and a first-run import is covered by the client's `StartTimeout`.
 
 ### Half-close and EOF
 

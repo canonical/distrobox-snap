@@ -9,8 +9,9 @@ description: |
   networking; no host-root daemon is used.
 
   Includes the per-user toolboxd service and static toolbox-shell
-  client behind the toolbox interface, plus a read-only content plug
-  at $SNAP/seed for the ubuntu-toolbox-seed offline image. The
+  client behind the toolbox interface, plus a short-lived
+  socket-activated seed-import user service with a read-only content
+  plug at $SNAP/seed for the ubuntu-toolbox-seed offline image. The
   snap stays graded devel until real rootless container creation and
   the toolbox interface are verified in a VM.
 confinement: strict
@@ -32,12 +33,16 @@ apps:
       # runtime policy (mount/capability/seccomp and the nested
       # snap.<instance>.<app>//container AppArmor profile). home,
       # network and network-bind remain needed by Podman/Distrobox.
-      # Keep these plugs off toolbox-shell; toolboxd has its own.
+      # Display/audio plugs match the gadget connections for container
+      # apps; audio-record is intentionally not declared/connected.
       - home
       - network
       - network-bind
       - rootless-container
-      - ubuntu-toolbox-seed
+      - opengl
+      - wayland
+      - x11
+      - audio-playback
   toolboxd:
     command: bin/toolboxd
     daemon: simple
@@ -53,6 +58,32 @@ apps:
       - network
       - network-bind
       - rootless-container
+      - opengl
+      - wayland
+      - x11
+      - audio-playback
+  seed-import:
+    command: bin/seed-import
+    daemon: simple
+    daemon-scope: user
+    # Short-lived socket-activated helper: exit after one request so the
+    # next activation gets a fresh mount namespace and fresh seed view.
+    restart-condition: never
+    sockets:
+      seed-import-socket:
+        # Rendered by snapd for user daemons as
+        # %t/snap.<instance>/seed-import.sock, matching toolboxd's
+        # XDG_RUNTIME_DIR.
+        listen-stream: $XDG_RUNTIME_DIR/seed-import.sock
+        socket-mode: 0600
+    plugs:
+      # snapd requires network-bind for declared sockets (listen/accept
+      # on the local unix socket). rootless-container provides the
+      # container runtime policy for the fixed local podman pull; the
+      # content plug is deliberately attached only to this short-lived
+      # app, not to long-lived toolboxd/distrobox.
+      - network-bind
+      - rootless-container
       - ubuntu-toolbox-seed
   toolbox-shell:
     command: bin/toolbox-shell
@@ -62,9 +93,11 @@ slots:
     interface: toolbox
 
 plugs:
-  # Read-only mount point for the offline seed provided by the future
-  # ubuntu-toolbox-seed content snap. Both container-owning apps plug it;
-  # toolbox-shell deliberately does not.
+  # Read-only mount point for the offline seed provided by the
+  # ubuntu-toolbox-seed content snap. Top-level name stays
+  # ubuntu-toolbox-seed so the gadget connection
+  # distrobox:ubuntu-toolbox-seed still resolves; only the short-lived
+  # socket-activated seed-import app references it.
   ubuntu-toolbox-seed:
     interface: content
     content: ubuntu-toolbox-seed
@@ -88,11 +121,13 @@ parts:
       }
       build toolboxd toolboxd
       build toolbox-shell toolbox-shell
+      build seed-import seed-import
       build distrobox-wrapper distrobox-wrapper
       build podman-wrapper podman-wrapper
       build crun-wrapper crun-wrapper
       install -Dm755 "${CRAFT_PART_BUILD}/toolboxd" "${CRAFT_PART_INSTALL}/bin/toolboxd"
       install -Dm755 "${CRAFT_PART_BUILD}/toolbox-shell" "${CRAFT_PART_INSTALL}/bin/toolbox-shell"
+      install -Dm755 "${CRAFT_PART_BUILD}/seed-import" "${CRAFT_PART_INSTALL}/bin/seed-import"
       install -Dm755 "${CRAFT_PART_BUILD}/distrobox-wrapper" "${CRAFT_PART_INSTALL}/bin/distrobox-wrapper"
       install -Dm755 "${CRAFT_PART_BUILD}/podman-wrapper" "${CRAFT_PART_INSTALL}/bin/podman"
       install -Dm755 "${CRAFT_PART_BUILD}/crun-wrapper" "${CRAFT_PART_INSTALL}/bin/crun-wrapper"
@@ -101,6 +136,7 @@ parts:
       # because conmon scrubs the environment before executing it.
       ln -sf crun-wrapper "${CRAFT_PART_INSTALL}/bin/crun-wrapper-distrobox"
       ln -sf crun-wrapper "${CRAFT_PART_INSTALL}/bin/crun-wrapper-toolboxd"
+      ln -sf crun-wrapper "${CRAFT_PART_INSTALL}/bin/crun-wrapper-seed-import"
 
   distrobox:
     plugin: nil

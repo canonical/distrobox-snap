@@ -2,13 +2,11 @@ package server_test
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
-	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -109,48 +107,48 @@ func TestDistroboxBackendAutoCreatesMissingContainerOffline(t *testing.T) {
 	}
 }
 
-func writeBackendSeed(t *testing.T) string {
-	t.Helper()
-	dir := t.TempDir()
-	files := map[string]string{
-		"oci/oci-layout": `{"imageLayoutVersion":"1.0.0"}`,
-		"oci/index.json": `{"schemaVersion":2,"manifests":[]}`,
-		"oci/blobs/sha256/" + strings.Repeat("b", 64): "blob",
+type seedCall struct {
+	image     string
+	container string
+}
+
+type fakeSeedEnsurer struct {
+	mu     sync.Mutex
+	calls  []seedCall
+	ensure func(ctx context.Context, image, container string) error
+}
+
+func (f *fakeSeedEnsurer) Ensure(ctx context.Context, image, container string) error {
+	f.mu.Lock()
+	f.calls = append(f.calls, seedCall{image: image, container: container})
+	ensure := f.ensure
+	f.mu.Unlock()
+	if ensure != nil {
+		return ensure(ctx, image, container)
 	}
-	var names []string
-	for rel := range files {
-		names = append(names, rel)
-	}
-	sort.Strings(names)
-	var sums strings.Builder
-	for _, rel := range names {
-		full := filepath.Join(dir, filepath.FromSlash(rel))
-		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(full, []byte(files[rel]), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		sum := sha256.Sum256([]byte(files[rel]))
-		sums.WriteString(hex.EncodeToString(sum[:]) + "  " + rel + "\n")
-	}
-	if err := os.WriteFile(filepath.Join(dir, "SHA256SUMS"), []byte(sums.String()), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	return dir
+	return nil
+}
+
+func (f *fakeSeedEnsurer) recorded() []seedCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]seedCall, len(f.calls))
+	copy(out, f.calls)
+	return out
 }
 
 func TestDistroboxBackendImportsSeedBeforeCreate(t *testing.T) {
-	seedDir := writeBackendSeed(t)
 	createLock := filepath.Join(t.TempDir(), "toolboxd-create.lock")
 	var mu sync.Mutex
 	imageExists := false
 	created := false
-	lockHeldDuringPull := false
+	lockHeldDuringImport := false
+	var sequence []string
 	runner := &fakeRunner{run: func(ctx context.Context, argv []string, env []string) (server.RunResult, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		cmd := strings.Join(argv, " ")
+		sequence = append(sequence, cmd)
 		switch {
 		case cmd == "podman container exists ubuntu":
 			if created {
@@ -162,16 +160,6 @@ func TestDistroboxBackendImportsSeedBeforeCreate(t *testing.T) {
 				return server.RunResult{ExitCode: 0}, nil
 			}
 			return server.RunResult{ExitCode: 1}, nil
-		case cmd == "podman pull oci:"+filepath.Join(seedDir, "oci")+":localhost/ubuntu-toolbox:26.04":
-			f, err := os.OpenFile(createLock, os.O_CREATE|os.O_RDWR, 0o600)
-			if err != nil {
-				t.Fatalf("open create lock during pull: %v", err)
-			}
-			err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-			lockHeldDuringPull = errors.Is(err, syscall.EWOULDBLOCK)
-			_ = f.Close()
-			imageExists = true
-			return server.RunResult{ExitCode: 0}, nil
 		case cmd == "distrobox-wrapper create --name ubuntu --image localhost/ubuntu-toolbox:26.04 --yes":
 			created = true
 			return server.RunResult{ExitCode: 0}, nil
@@ -180,16 +168,30 @@ func TestDistroboxBackendImportsSeedBeforeCreate(t *testing.T) {
 			return server.RunResult{}, nil
 		}
 	}}
+	ensurer := &fakeSeedEnsurer{ensure: func(ctx context.Context, image, container string) error {
+		if image != server.DefaultToolboxImage || container != "ubuntu" {
+			t.Fatalf("Ensure(%q, %q), want fixed default scope", image, container)
+		}
+		f, err := os.OpenFile(createLock, os.O_CREATE|os.O_RDWR, 0o600)
+		if err != nil {
+			t.Fatalf("open create lock during seed import: %v", err)
+		}
+		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		lockHeldDuringImport = errors.Is(err, syscall.EWOULDBLOCK)
+		_ = f.Close()
+		mu.Lock()
+		sequence = append(sequence, "seed-import")
+		imageExists = true
+		mu.Unlock()
+		return nil
+	}}
 	b := &server.DistroboxBackend{
 		Binary:       "distrobox-wrapper",
 		PodmanBinary: "podman",
 		Env:          []string{"HOME=/home/alice", "DISTROBOX_SNAP_APP=toolboxd"},
 		LockPath:     createLock,
-		SeedImporter: &seedimport.Importer{
-			SeedDir:  seedDir,
-			LockPath: filepath.Join(t.TempDir(), "seed-import.lock"),
-		},
-		Runner: runner,
+		SeedImporter: ensurer,
+		Runner:       runner,
 	}
 	cmd, err := b.Command("ubuntu")
 	if err != nil {
@@ -198,58 +200,56 @@ func TestDistroboxBackendImportsSeedBeforeCreate(t *testing.T) {
 	if got, want := cmd.Args, []string{"distrobox-wrapper", "enter", "ubuntu"}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("command args = %q, want %q", got, want)
 	}
-	if !lockHeldDuringPull {
-		t.Fatal("existing toolboxd create lock was not held during seed import")
+	if !lockHeldDuringImport {
+		t.Fatal("existing toolboxd create lock was not held during seed-import call")
 	}
-	calls := runner.recorded()
-	var cmds []string
-	for _, c := range calls {
-		cmds = append(cmds, strings.Join(c.argv, " "))
+	if calls := ensurer.recorded(); len(calls) != 1 || calls[0].image != server.DefaultToolboxImage || calls[0].container != "ubuntu" {
+		t.Fatalf("seed-import calls = %+v, want one fixed-scope call", calls)
 	}
-	pullIdx, createIdx := -1, -1
-	for i, c := range cmds {
-		if strings.HasPrefix(c, "podman pull oci:") {
-			pullIdx = i
+	mu.Lock()
+	gotSequence := append([]string(nil), sequence...)
+	mu.Unlock()
+	var callOrder []string
+	for _, event := range gotSequence {
+		if event == "podman container exists ubuntu" {
+			callOrder = append(callOrder, "container")
+		} else if event == "seed-import" {
+			callOrder = append(callOrder, "seed")
+		} else if event == "podman image exists localhost/ubuntu-toolbox:26.04" {
+			callOrder = append(callOrder, "image")
+		} else if strings.HasPrefix(event, "distrobox-wrapper create ") {
+			callOrder = append(callOrder, "create")
 		}
-		if strings.HasPrefix(c, "distrobox-wrapper create ") {
-			createIdx = i
-		}
 	}
-	if pullIdx < 0 || createIdx < 0 || pullIdx > createIdx {
-		t.Fatalf("expected seed pull before distrobox create: %q", cmds)
+	wantOrder := []string{"container", "seed", "image", "create"}
+	if !reflect.DeepEqual(callOrder, wantOrder) {
+		t.Fatalf("call order = %v, want %v (all calls: %v)", callOrder, wantOrder, gotSequence)
 	}
 }
 
 func TestDistroboxBackendSeedImportFailureStopsCreate(t *testing.T) {
-	seedDir := writeBackendSeed(t)
-	if err := os.WriteFile(filepath.Join(seedDir, "oci", "unlisted"), []byte("x"), 0o644); err != nil {
-		t.Fatal(err)
-	}
 	runner := &fakeRunner{run: func(ctx context.Context, argv []string, env []string) (server.RunResult, error) {
 		cmd := strings.Join(argv, " ")
-		switch cmd {
-		case "podman container exists ubuntu", "podman image exists localhost/ubuntu-toolbox:26.04":
-			return server.RunResult{ExitCode: 1}, nil
-		default:
-			t.Fatalf("unexpected command %q (must not pull/create on seed failure)", argv)
-			return server.RunResult{}, nil
+		if cmd != "podman container exists ubuntu" {
+			t.Fatalf("unexpected command %q (must not check image/create on seed failure)", argv)
 		}
+		return server.RunResult{ExitCode: 1}, nil
+	}}
+	ensurer := &fakeSeedEnsurer{ensure: func(ctx context.Context, image, container string) error {
+		return errors.New("seed verify failed")
 	}}
 	b := &server.DistroboxBackend{
 		PodmanBinary: "podman",
 		LockPath:     filepath.Join(t.TempDir(), "create.lock"),
-		SeedImporter: &seedimport.Importer{
-			SeedDir:  seedDir,
-			LockPath: filepath.Join(t.TempDir(), "seed-import.lock"),
-		},
-		Runner: runner,
+		SeedImporter: ensurer,
+		Runner:       runner,
 	}
-	if _, err := b.Command("ubuntu"); err == nil || !strings.Contains(err.Error(), "prepare offline toolbox image") {
+	if _, err := b.Command("ubuntu"); err == nil || !strings.Contains(err.Error(), "prepare offline toolbox image") || !strings.Contains(err.Error(), "seed verify failed") {
 		t.Fatalf("Command error = %v, want seed verification failure", err)
 	}
 }
 
-func TestDistroboxBackendExistingImageSkipsSeedImportWithoutSeed(t *testing.T) {
+func TestDistroboxBackendExistingImageCallsSeedServiceThenCreates(t *testing.T) {
 	var mu sync.Mutex
 	created := false
 	runner := &fakeRunner{run: func(ctx context.Context, argv []string, env []string) (server.RunResult, error) {
@@ -265,23 +265,98 @@ func TestDistroboxBackendExistingImageSkipsSeedImportWithoutSeed(t *testing.T) {
 			created = true
 			return server.RunResult{ExitCode: 0}, nil
 		default:
-			t.Fatalf("unexpected command %q (seed must not be touched when image exists)", argv)
+			t.Fatalf("unexpected command %q", argv)
+			return server.RunResult{}, nil
+		}
+	}}
+	ensurer := &fakeSeedEnsurer{}
+	b := &server.DistroboxBackend{
+		PodmanBinary: "podman",
+		SeedImporter: ensurer,
+		Runner:       runner,
+	}
+	if _, err := b.Command("ubuntu"); err != nil {
+		t.Fatalf("Command with existing image: %v", err)
+	}
+	if !created {
+		t.Fatal("container was not created from existing image")
+	}
+	if calls := ensurer.recorded(); len(calls) != 1 {
+		t.Fatalf("seed-import calls = %+v, want 1", calls)
+	}
+}
+
+func TestDistroboxBackendCallsSeedImportOverSocket(t *testing.T) {
+	dir, err := os.MkdirTemp("", "tb-si-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	socketPath := filepath.Join(dir, "seed.sock")
+	ln, err := net.Listen("unix", socketPath)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	createLock := filepath.Join(dir, "create.lock")
+	lockHeldDuringCall := false
+	svc, err := seedimport.NewService(seedimport.ServiceConfig{
+		SeedDir:  filepath.Join(dir, "missing-seed"),
+		LockPath: filepath.Join(dir, "seed-import.lock"),
+		Podman:   "podman",
+		Runner: seedimport.RunnerFunc(func(ctx context.Context, argv []string, env []string) (seedimport.Result, error) {
+			if strings.Join(argv, " ") != "podman container exists ubuntu" {
+				t.Fatalf("service ran unexpected command %q", argv)
+			}
+			f, err := os.OpenFile(createLock, os.O_CREATE|os.O_RDWR, 0o600)
+			if err != nil {
+				t.Fatalf("open create lock during service call: %v", err)
+			}
+			err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+			lockHeldDuringCall = errors.Is(err, syscall.EWOULDBLOCK)
+			_ = f.Close()
+			// Existing container -> service skips without touching the seed.
+			return seedimport.Result{ExitCode: 0}, nil
+		}),
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- svc.ServeOne(context.Background(), ln, 0) }()
+	defer ln.Close()
+
+	runner := &fakeRunner{run: func(ctx context.Context, argv []string, env []string) (server.RunResult, error) {
+		switch strings.Join(argv, " ") {
+		case "podman container exists ubuntu":
+			return server.RunResult{ExitCode: 1}, nil
+		case "podman image exists localhost/ubuntu-toolbox:26.04":
+			return server.RunResult{ExitCode: 0}, nil
+		case "distrobox create --name ubuntu --image localhost/ubuntu-toolbox:26.04 --yes":
+			return server.RunResult{ExitCode: 0}, nil
+		default:
+			t.Fatalf("unexpected backend command %q", argv)
 			return server.RunResult{}, nil
 		}
 	}}
 	b := &server.DistroboxBackend{
 		PodmanBinary: "podman",
-		SeedImporter: &seedimport.Importer{
-			SeedDir:  filepath.Join(t.TempDir(), "removed-seed"),
-			LockPath: filepath.Join(t.TempDir(), "seed-import.lock"),
-		},
-		Runner: runner,
+		LockPath:     createLock,
+		SeedImporter: &seedimport.Client{SocketPath: socketPath},
+		Runner:       runner,
 	}
 	if _, err := b.Command("ubuntu"); err != nil {
-		t.Fatalf("Command with existing image and removed seed: %v", err)
+		t.Fatalf("Command: %v", err)
 	}
-	if !created {
-		t.Fatal("container was not created from existing image")
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("ServeOne: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("socket-activated seed service did not exit after one request")
+	}
+	if !lockHeldDuringCall {
+		t.Fatal("create lock was not held during socket seed-import call")
 	}
 }
 

@@ -113,17 +113,19 @@ func main() {
 				os.Exit(1)
 			}
 			baseEnv = snapenv.BuildToolboxdEnv(os.Environ(), env)
+			seedSocketPath := env.SeedImportSocketPath()
+			if seedSocketPath == "" {
+				fmt.Fprintln(os.Stderr, "toolboxd: seed-import socket path unavailable (XDG_RUNTIME_DIR unset)")
+				os.Exit(1)
+			}
 			db := &server.DistroboxBackend{
 				Binary:       *distrobox,
 				PodmanBinary: *podman,
 				Image:        *image,
 				Env:          baseEnv,
 				LockPath:     filepath.Join(env.UserCommon, "toolboxd-create.lock"),
-				SeedImporter: &seedimport.Importer{
-					SeedDir:  env.SeedDir(),
-					LockPath: env.SeedImportLockPath(),
-				},
-				Logger: logger,
+				SeedImporter: &seedimport.Client{SocketPath: seedSocketPath},
+				Logger:       logger,
 			}
 			if !distroboxSet {
 				db.Binary = env.DistroboxWrapperPath()

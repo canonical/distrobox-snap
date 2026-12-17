@@ -542,6 +542,14 @@ func TestSeedPaths(t *testing.T) {
 	if got, want := env.SeedImportLockPath(), filepath.Join(env.UserCommon, "seed-import.lock"); got != want {
 		t.Fatalf("SeedImportLockPath = %q, want %q", got, want)
 	}
+	if got, want := env.SeedImportSocketPath(), filepath.Join(env.RuntimeDir, "seed-import.sock"); got != want {
+		t.Fatalf("SeedImportSocketPath = %q, want %q", got, want)
+	}
+	noRuntime := env
+	noRuntime.RuntimeDir = ""
+	if got := noRuntime.SeedImportSocketPath(); got != "" {
+		t.Fatalf("SeedImportSocketPath without runtime dir = %q, want empty", got)
+	}
 }
 
 func TestWrapperPaths(t *testing.T) {

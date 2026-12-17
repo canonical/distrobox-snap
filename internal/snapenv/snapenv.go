@@ -87,6 +87,19 @@ func (e Env) SeedImportLockPath() string {
 	return filepath.Join(e.UserCommon, "seed-import.lock")
 }
 
+// SeedImportSocketName is the socket-activated seed-import service socket
+// basename in the snap-private user runtime directory.
+const SeedImportSocketName = "seed-import.sock"
+
+// SeedImportSocketPath is the same-snap user runtime socket path for the
+// socket-activated seed-import service.
+func (e Env) SeedImportSocketPath() string {
+	if e.RuntimeDir == "" {
+		return ""
+	}
+	return filepath.Join(e.RuntimeDir, SeedImportSocketName)
+}
+
 func (e Env) DistroboxPath() string {
 	return "/snap/bin/" + e.Instance
 }

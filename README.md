@@ -12,9 +12,12 @@ the local offline image, and pairs with the static `toolbox-shell`
 client through the `toolbox` snapd interface. `toolboxd` also filters
 the globally enabled user-manager starts so only real extrausers
 desktop accounts run it. The `ubuntu-toolbox-seed` content snap is
-mounted read-only at `$SNAP/seed`; `toolboxd` verifies its SHA256SUMS and
-imports the uncompressed OCI layout into each user's writable native
-overlay storage before auto-creating the default container.
+mounted read-only at `$SNAP/seed` through a content plug attached only
+to the short-lived socket-activated `seed-import` user service. On
+request from `toolboxd`, that service verifies `SHA256SUMS`, copies the
+OCI layout to a private temporary directory, closes the seed, and imports
+it offline into each user's writable native overlay storage before
+auto-creating the default container.
 
 ## Repository layout
 
@@ -22,6 +25,11 @@ overlay storage before auto-creating the default container.
   (static Go binaries; protocol in `PROTOCOL.md`). `toolboxd` is the
   `daemon-scope: user` service in the snap; `toolbox-shell` is the
   privilege-free static client.
+- `cmd/seed-import` — short-lived socket-activated user service. systemd
+  passes the listening fd from the snapd-generated socket unit
+  (`snap.distrobox.seed-import.seed-import-socket.socket`); the process
+  accepts one toolboxd connection, handles one fixed-scope request, and
+  exits so the next activation gets a fresh mount namespace and seed view.
 - `internal/userfilter` — desktop-user check against Ubuntu Core's
   extrausers passwd database (`/var/lib/extrausers/passwd`) plus
   `SNAP_REAL_HOME`, rejecting root, system users, GDM dynamic
@@ -38,20 +46,29 @@ overlay storage before auto-creating the default container.
   writes it into the OCI config before execing the staged `crun`.
 - `internal/snapenv` — snap path resolution, config rendering, env
   scrubbing and revision-safe user provisioning.
-- `internal/seedimport` — offline seed verification/import helper:
-  SHA256SUMS + OCI layout validation, skip-if-image-exists, per-user
-  flock recheck, fixed local OCI pull, failed/interrupted cleanup.
+- `internal/seedimport` — offline seed verification/import helper and
+  socket RPC client/service: SHA256SUMS + OCI layout validation,
+  container/image skip before seed access, per-user flock recheck,
+  hash-verified copy to a private temp dir under `$SNAP_USER_COMMON`,
+  fixed local OCI pull from that copy, failed/interrupted cleanup, and
+  systemd fd-3 activation.
 - `internal/crunwrap` — crun wrapper profile resolution and OCI config
   rewriting.
 - `snap/snapcraft.yaml` — snapcraft recipe (`core26`, strict, amd64 +
-  arm64): `distrobox` CLI, `toolboxd` user service (`daemon: simple`,
+  arm64): `distrobox` CLI and `toolboxd` user service (`daemon: simple`,
   `daemon-scope: user`, `restart-condition: on-failure`, app-level
   `toolbox` slot, plugs `home`, `network`, `network-bind`,
+  `rootless-container`, `opengl`, `wayland`, `x11`, `audio-playback`),
+  short-lived `seed-import` user service (`daemon: simple`,
+  `daemon-scope: user`, `restart-condition: never`, socket
+  `$XDG_RUNTIME_DIR/seed-import.sock` mode `0600`, plugs `network-bind`,
   `rootless-container`, `ubuntu-toolbox-seed`) and privilege-free
   `toolbox-shell` client; top-level `toolbox` slot declares the
   `toolbox` interface and top-level `ubuntu-toolbox-seed` content plug
-  targets `$SNAP/seed` read-only (plugged by `distrobox` and `toolboxd`,
-  not `toolbox-shell`).
+  targets `$SNAP/seed` read-only. Only `seed-import` references the
+  content plug; `distrobox`/`toolboxd` share the snap-level
+  display/audio and container plugs, and `audio-record` stays
+  undeclared/unconnected.
   `grade: devel` remains until the VM/interface checks complete.
 - `snap/patches/distrobox-v2-snap.patch` — minimal upstream patch for
   refresh-stable executable paths, offline icon generation, unreadable
@@ -135,15 +152,27 @@ wrapper writes:
 
 The `distrobox` app and the `toolboxd` app both plug `home`, `network`,
 `network-bind`, `rootless-container` (the super-privileged C1 container
-policy, replacing plain `userns`) and `ubuntu-toolbox-seed` (content
-`ubuntu-toolbox-seed`, read-only target `$SNAP/seed`, connected by the
-model/gadget); `toolboxd` additionally
-carries the app-level `toolbox` slot (the interface supplies
-bind/listen/accept seccomp). The `toolbox-shell` app deliberately has
-no container privileges and no plugs.
+policy, replacing plain `userns`), `opengl`, `wayland`, `x11` and
+`audio-playback` (the gadget's snap-level connections
+`distrobox:opengl`, `distrobox:wayland`, `distrobox:x11`,
+`distrobox:audio-playback` resolve once these app plugs are declared;
+`audio-record` stays intentionally disconnected); `toolboxd`
+additionally carries the app-level `toolbox` slot (the interface
+supplies bind/listen/accept seccomp). The top-level
+`ubuntu-toolbox-seed` content plug (`content: ubuntu-toolbox-seed`,
+read-only target `$SNAP/seed`, gadget connection
+`distrobox:ubuntu-toolbox-seed`) is referenced only by the short-lived
+`seed-import` app, which also plugs `network-bind` (required for its
+declared socket) and `rootless-container`. The `toolbox-shell` app
+deliberately has no container privileges and no plugs.
 Do not enable Podman's systemd cgroup manager or grant session D-Bus
 `StartTransientUnit`: C1 showed that is a sandbox escape. `toolboxd`
-does not use the session D-Bus.
+does not use the session D-Bus. The seed-import service uses only the
+same-snap Unix socket under the snap-private user runtime directory.
+The `rootless-container` AppArmor snippet already permits transitions to
+`snap.<instance>.*//container`; `crun-wrapper-<app>` is installed for
+`seed-import` as well as `distrobox`/`toolboxd`, so no new cross-app
+policy was needed.
 
 Podman 5.7's containers/image policy lookup uses
 `$HOME/.config/containers/policy.json` or `/etc/containers/policy.json`
@@ -177,34 +206,66 @@ the snap wrapper environment (`$SNAP/bin/distrobox-wrapper` and
 paths, and strips `DBX_*`/`CONTAINERS_*` overrides inherited from the
 user manager). Under an in-process mutex plus an `flock` on
 `$SNAP_USER_COMMON/toolboxd-create.lock`, it checks
-`podman container exists ubuntu`. If the container is missing, the seed
-import helper runs under that same lock before image/create:
+`podman container exists ubuntu`. If the container is missing, it calls
+the `seed-import` service over the same-snap Unix socket
+`$XDG_RUNTIME_DIR/seed-import.sock` (snap-private
+`/run/user/<uid>/snap.distrobox/seed-import.sock`) while holding that
+lock, before the image/create steps:
 
-- It first checks `podman image exists localhost/ubuntu-toolbox:26.04`;
-  if the image exists it skips immediately without reading the seed
-  (a removed or refreshed seed mount is safe).
-- If missing, it verifies every file listed in `$SNAP/seed/SHA256SUMS`
-  plus the OCI layout (`oci/index.json`, `oci/oci-layout`, and all files
-  under `oci/`) before touching Podman storage; any checksum, missing
-  file, symlink or unlisted layout file fails clearly with no pull/rmi.
-- It takes a per-user flock `$SNAP_USER_COMMON/seed-import.lock`,
-  rechecks image existence after acquiring, and imports offline with the
-  fixed command
-  `podman pull oci:$SNAP/seed/oci:localhost/ubuntu-toolbox:26.04`
-  (local OCI transport only, no registry/network pull).
+- The `seed-import` app declares a snapd socket entry named
+  `seed-import-socket`: `listen-stream:
+  $XDG_RUNTIME_DIR/seed-import.sock`, `socket-mode: 0600`, daemon
+  `simple`, `daemon-scope: user`, `restart-condition: never`. Snapd
+  renders the user socket as `%t/snap.<instance>/seed-import.sock`
+  (unit `snap.distrobox.seed-import.seed-import-socket.socket`) and
+  starts `snap.distrobox.seed-import.service` on connection. The service
+  receives the listening fd via systemd socket activation
+  (`LISTEN_FDS=1`, `LISTEN_PID`, fd 3), accepts one connection, checks
+  `SO_PEERCRED` UID, handles exactly one bounded JSON request
+  (`version`, fixed `image` `localhost/ubuntu-toolbox:26.04`, fixed
+  `container` `ubuntu`), writes one response and exits. The socket unit
+  keeps listening, so the next request activates a brand-new process with
+  a fresh mount namespace and a fresh view of the current seed revision.
+  No systemd D-Bus is used.
+- In the service, `podman container exists ubuntu` and (unless an
+  incomplete-import marker exists) `podman image exists
+  localhost/ubuntu-toolbox:26.04` run first. If the container or image
+  already exists, it returns `skipped` immediately without reading the
+  seed or acquiring the lock (a removed/disconnected or refreshed seed is
+  safe, and existing containers are unaffected).
+- Otherwise it takes the per-user flock
+  `$SNAP_USER_COMMON/seed-import.lock`, rechecks container/marker/image,
+  and recovers a previous interrupted import by removing only the
+  possibly partial tag recorded by the transient `.incomplete` marker and
+  clearing the marker before retrying.
+- It verifies every file listed in `$SNAP/seed/SHA256SUMS` plus the OCI
+  layout (`oci/index.json`, `oci/oci-layout`, and all files under
+  `oci/`) before touching Podman storage; any checksum, missing file,
+  symlink or unlisted layout file fails clearly with no pull/rmi.
+- It removes stale `.seed-import-*` temporary directories, creates a
+  private `0700` temporary directory under `$SNAP_USER_COMMON`, copies
+  only the verified `oci/` payload into it while re-hashing every copied
+  file, and closes every seed file descriptor before starting Podman.
+- It writes the transient `.incomplete` marker and imports offline from
+  the private copy with the fixed command
+  `podman pull oci:<temp>/oci:localhost/ubuntu-toolbox:26.04` (local OCI
+  transport only, no registry/network pull). Podman never sees an open
+  path into the content mount, so no long-lived Podman/pause process can
+  pin the old seed mount namespace.
 - There is no success marker file: local image presence is the source of
-  truth. A transient `.incomplete` marker is written only after the
-  pre-import absence check and removed after success/cleanup; an
-  interrupted import leaves it so the next run removes any partial tag
-  safely (`rmi -f`) and retries. A failed pull removes only a tag that
-  was confirmed absent before the attempt, never a previous good image.
-  All files opened under `$SNAP/seed` are closed before returning.
+  truth. The temporary copy is removed on success and failure paths; a
+  failed pull removes only a tag that was confirmed absent before the
+  attempt, never a previous good image; the marker stays only if cleanup
+  failed so a later run retries recovery.
 
-After the seed helper, it verifies `podman image exists
-localhost/ubuntu-toolbox:26.04` and runs
+After the service returns `imported` or `skipped`, the backend verifies
+`podman image exists localhost/ubuntu-toolbox:26.04` and runs
 `distrobox create --name ubuntu --image localhost/ubuntu-toolbox:26.04 --yes`.
 A missing offline seed/image still fails without any network pull
-attempt. After ensuring the container exists, it runs the fixed
+attempt. Existing containers depend only on the user's imported storage,
+so seed refresh/removal never affects them; a refreshed seed is copied
+and imported on the next fresh import without restarting `toolboxd`.
+After ensuring the container exists, it runs the fixed
 `distrobox enter ubuntu` on the server PTY. The daemon emits no OSC 777
 sequences (container tracking belongs to the container shell
 environment, not the daemon). Environment variables that conmon scrubs
@@ -273,12 +334,14 @@ the full subuid mappings with the patched libsubid) remain V3 items.
 
 ## Build (binaries)
 
-Requires Go (standard library only for toolboxd/toolbox-shell and the
-wrappers, no external modules) and Linux for the PTY syscalls.
+Requires Go (standard library only for toolboxd/toolbox-shell,
+seed-import and the wrappers, no external modules) and Linux for the
+PTY syscalls.
 
 ```
 CGO_ENABLED=0 go build -o bin/toolboxd ./cmd/toolboxd
 CGO_ENABLED=0 go build -o bin/toolbox-shell ./cmd/toolbox-shell
+CGO_ENABLED=0 go build -o bin/seed-import ./cmd/seed-import
 ```
 
 The resulting binaries are statically linked (`CGO_ENABLED=0`).
@@ -438,9 +501,14 @@ options), Podman HOME pointing at the snap-owned policy.json symlink
 (without creating real-home config), revision-change regeneration,
 per-app config isolation, seed import checksum/layout verification,
 skip-without-seed, flock serialization, interrupted/cleanup-failure
-recovery, no long-lived seed file handles, and backend auto-create
-wiring under the existing lock; also `SNAP_*`/`LD_*`/`DBX_*`/
-`CONTAINERS_*` env scrubbing, stable
+recovery, no long-lived seed file handles, hash-verified copy to a
+private temp dir under `$SNAP_USER_COMMON`, temporary/lock cleanup,
+socket RPC validation/peer-UID checks, single-request service lifecycle,
+fake and real fd-3 socket activation, fixed image/container scope, and
+backend socket-client auto-create wiring under the existing lock; also
+snap metadata checks for the missing display/audio plugs, socket entry,
+service plugs and content-plug attachment; plus
+`SNAP_*`/`LD_*`/`DBX_*`/`CONTAINERS_*` env scrubbing, stable
 `DISTROBOX_PATH` and helper-script paths, crun wrapper path/profile
 resolution (including parallel instances and `toolboxd`), OCI config
 profile injection, and staged library path order (the multiarch
@@ -477,14 +545,20 @@ greeter/wizard names/homes, disabled shells and mismatched
   (`0 1000 1` plus the `65536` range) for `podman info`, pause and
   container creation.
 - V3 live checks: content interface mount visible read-only at
-  `$SNAP/seed` for `distrobox` and `toolboxd` (not `toolbox-shell`),
-  strict-snap offline first-run import by `toolboxd` and container
-  create/enter, seed refresh/removal while `toolboxd` is running, and a
-  fresh import seeing refreshed seed content without a daemon restart.
+  `$SNAP/seed` with access only through the short-lived `seed-import`
+  service (not `distrobox`/`toolboxd`/`toolbox-shell`), snapd user socket
+  unit and fd-3 activation/lifecycle on a booted image, strict-snap
+  offline first-run import by `toolboxd` and container create/enter, seed
+  refresh/removal while `toolboxd` is running, and a fresh import seeing
+  refreshed seed content without a daemon restart or pause-process
+  restart.
 - V3 checks that Podman pull/create use the snap-owned policy.json via
   the wrapper HOME override without touching the real hidden home
-  config, and that the seed helper recovers cleanly from an interrupted
-  import in the live snap.
+  config, and that the seed-import helper recovers cleanly from an
+  interrupted import in the live snap.
+- Known minor limitation: upstream Distrobox v2 flattens a non-zero
+  container command exit status to exit status 1 (documented in V3; not
+  trivially fixable in the snap patch).
 - Terminal integration (Ptyxis, OSC 777 emitted by the container shell
   environment).
 - Host desktop entry/icon visibility: the wrapper keeps XDG config/data
