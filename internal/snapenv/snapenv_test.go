@@ -431,6 +431,41 @@ func TestSnapshotLibraryPathPutsPatchedLibsubidFirst(t *testing.T) {
 	}
 }
 
+func TestBuildEnvPreservesSessionDisplayVars(t *testing.T) {
+	env := testEnv(t, "toolboxd")
+	sessionVars := map[string]string{
+		"DISPLAY":              ":0",
+		"WAYLAND_DISPLAY":      "/run/user/1000/snap.ubuntu-desktop-session/wayland-0",
+		"XAUTHORITY":           "/run/user/1000/snap.ubuntu-desktop-session/.mutter-Xwaylandauth.ABC123",
+		"XDG_SESSION_TYPE":     "wayland",
+		"XDG_CURRENT_DESKTOP":  "ubuntu:GNOME",
+		"XDG_SESSION_DESKTOP":  "ubuntu",
+		"PULSE_SERVER":         "unix:/run/user/1000/pulse/native",
+		"PIPEWIRE_RUNTIME_DIR": "/run/user/1000",
+	}
+	base := []string{
+		"HOME=" + env.RealHome,
+		"PATH=/usr/bin:/bin",
+		"LD_PRELOAD=/evil.so",
+		"SNAP_NAME=distrobox",
+	}
+	for k, v := range sessionVars {
+		base = append(base, k+"="+v)
+	}
+	for name, built := range map[string][]string{
+		"distrobox": BuildDistroboxEnv(base, env),
+		"toolboxd":  BuildToolboxdEnv(base, env),
+		"podman":    BuildPodmanEnv(base, env),
+	} {
+		got := mapFromSlice(built)
+		for k, want := range sessionVars {
+			if got[k] != want {
+				t.Errorf("%s env %s = %q, want %q", name, k, got[k], want)
+			}
+		}
+	}
+}
+
 func TestBuildPodmanEnvSetsStagedLibraries(t *testing.T) {
 	env := testEnv(t, "distrobox")
 	base := []string{

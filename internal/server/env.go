@@ -32,10 +32,7 @@ func BuildChildEnv(base []string, client []protocol.EnvVar) ([]string, error) {
 		env[key] = val
 	}
 	for _, e := range client {
-		if err := protocol.ValidateEnvKey(e.Key); err != nil {
-			return nil, fmt.Errorf("client environment: %w", err)
-		}
-		if err := protocol.ValidateEnvValue(e.Value); err != nil {
+		if err := protocol.ValidateEnvEntry(e.Key, e.Value); err != nil {
 			return nil, fmt.Errorf("client environment %s: %w", e.Key, err)
 		}
 		env[e.Key] = e.Value

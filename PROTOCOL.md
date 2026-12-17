@@ -74,8 +74,9 @@ width.
 ### `Start` environment entries
 
 `envCount` is at most 32. The client enforces the cap before sending (it
-keeps `TERM`, `COLORTERM` and `LANG` and includes sorted `LC_*` variables up
-to the limit), and the server rejects larger counts. Each entry is:
+keeps all allowlisted non-`LC_*` variables first and includes sorted `LC_*`
+variables up to the limit), and the server rejects larger counts. Each entry
+is:
 
 ```
 uint16 keyLen
@@ -86,16 +87,36 @@ byte   value[valLen]
 
 Rules, enforced by both sides:
 
-- `key` must match `^(TERM|COLORTERM|LANG|LC_[A-Za-z0-9_]+)$`, length 1..64.
-- `value` is valid UTF-8, contains no NUL, length 0..1024.
+- `key` must match `^(TERM|COLORTERM|LANG|LC_[A-Za-z0-9_]+|DISPLAY|WAYLAND_DISPLAY|XAUTHORITY|XDG_SESSION_TYPE|XDG_CURRENT_DESKTOP|XDG_SESSION_DESKTOP|PULSE_SERVER|PIPEWIRE_RUNTIME_DIR)$`, length 1..64.
+- `value` is valid UTF-8, contains no NUL, CR or LF, length 0..1024.
+- Key-specific value rules:
+  - `DISPLAY`: non-empty, only `A-Za-z0-9._:/+@=-` (for example `:0` or
+    `localhost:10.0`).
+  - `WAYLAND_DISPLAY`, `XAUTHORITY`, `PIPEWIRE_RUNTIME_DIR`: a clean absolute
+    path using only `A-Za-z0-9._-+/@%=,:`. The client normalizes a relative
+    `WAYLAND_DISPLAY` such as `wayland-0` against its own `XDG_RUNTIME_DIR`
+    before sending, so the container receives an absolute socket path even
+    though the container's `XDG_RUNTIME_DIR` may stay `snap.distrobox`. A
+    relative `WAYLAND_DISPLAY` is dropped if the client has no absolute
+    `XDG_RUNTIME_DIR`.
+  - `PULSE_SERVER`: an absolute path, optionally prefixed with `unix:` (for
+    example `unix:/run/user/1000/pulse/native`).
+  - `XDG_SESSION_TYPE`, `XDG_CURRENT_DESKTOP`, `XDG_SESSION_DESKTOP`:
+    non-empty, only `A-Za-z0-9._:+-`.
 - Duplicate keys are rejected.
 - Trailing bytes in the payload are rejected.
 - Keys outside the allowlist (for example `LD_PRELOAD`, `SNAP_NAME`, `PATH`,
-  `HOME`) are rejected with `Error` code `bad_request`.
+  `HOME`, `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`) are rejected with
+  `Error` code `bad_request`.
 
-The server builds the child environment from its own environment with every
-key starting with `SNAP` or `LD_` removed, then overlays the client's
-allowlisted variables (client values win for the same key).
+The client's `XDG_RUNTIME_DIR` is used only to normalize relative
+`WAYLAND_DISPLAY` and is not forwarded; arbitrary variables are never
+forwarded. The server builds the child environment from its own environment
+with every key starting with `SNAP` or `LD_` removed, then overlays the
+client's allowlisted variables (client values win for the same key). The
+snap wrappers preserve these variables, and upstream Distrobox's
+`containermanager.FilterEnvVars` forwards them to `podman exec --env=KEY=VALUE`
+so the container shell and graphical/audio clients receive them.
 
 ### Terminal geometry
 

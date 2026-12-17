@@ -795,13 +795,26 @@ func TestHandshakeErrors(t *testing.T) {
 		if err != nil || f.Type != protocol.MsgHelloAck {
 			t.Fatalf("HelloAck: frame=%v err=%v", f.Type, err)
 		}
-		req := protocol.StartRequest{Rows: 24, Cols: 80, Env: []protocol.EnvVar{{Key: "LD_PRELOAD", Value: "/evil.so"}}}
-		c.mustSend(protocol.MsgStart, req.Encode())
-		em := c.readError(2 * time.Second)
-		if em.Code != protocol.ErrCodeBadRequest {
-			t.Fatalf("error code = %v, want bad_request", em.Code)
+		for _, entry := range []protocol.EnvVar{
+			{Key: "LD_PRELOAD", Value: "/evil.so"},
+			{Key: "XDG_RUNTIME_DIR", Value: "/run/user/1000"},
+			{Key: "DBUS_SESSION_BUS_ADDRESS", Value: "unix:path=/run/user/1000/bus"},
+			{Key: "WAYLAND_DISPLAY", Value: "wayland-0"},
+		} {
+			c := dialRaw(t, ts.path)
+			c.mustSend(protocol.MsgHello, protocol.EncodeHello(protocol.Version))
+			f, err := c.next(2 * time.Second)
+			if err != nil || f.Type != protocol.MsgHelloAck {
+				t.Fatalf("HelloAck: frame=%v err=%v", f.Type, err)
+			}
+			req := protocol.StartRequest{Rows: 24, Cols: 80, Env: []protocol.EnvVar{entry}}
+			c.mustSend(protocol.MsgStart, req.Encode())
+			em := c.readError(2 * time.Second)
+			if em.Code != protocol.ErrCodeBadRequest {
+				t.Fatalf("error code for %s = %v, want bad_request", entry.Key, em.Code)
+			}
+			c.expectClosed(time.Second)
 		}
-		c.expectClosed(time.Second)
 	})
 
 	t.Run("bad Start size", func(t *testing.T) {
@@ -974,6 +987,9 @@ func TestEnvironmentFiltering(t *testing.T) {
 		"LANG=C.UTF-8",
 		"HOME=/home/tester",
 		"KEEP=yes",
+		"DISPLAY=:99",
+		"XDG_RUNTIME_DIR=/run/user/1000/snap.distrobox",
+		"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus",
 		"SNAP=distrobox-snap",
 		"SNAP_NAME=distrobox",
 		"SNAP_USER_DATA=/snap/data",
@@ -983,10 +999,18 @@ func TestEnvironmentFiltering(t *testing.T) {
 	}
 	clientEnv := []protocol.EnvVar{
 		{Key: "COLORTERM", Value: "truecolor"},
+		{Key: "DISPLAY", Value: ":0"},
 		{Key: "LANG", Value: "en_US.UTF-8"},
 		{Key: "LC_ALL", Value: "C.UTF-8"},
 		{Key: "LC_CTYPE", Value: "C.UTF-8"},
+		{Key: "PIPEWIRE_RUNTIME_DIR", Value: "/run/user/1000"},
+		{Key: "PULSE_SERVER", Value: "unix:/run/user/1000/pulse/native"},
 		{Key: "TERM", Value: "xterm-256color"},
+		{Key: "WAYLAND_DISPLAY", Value: "/run/user/1000/snap.ubuntu-desktop-session/wayland-0"},
+		{Key: "XAUTHORITY", Value: "/run/user/1000/snap.ubuntu-desktop-session/.mutter-Xwaylandauth.ABC123"},
+		{Key: "XDG_CURRENT_DESKTOP", Value: "ubuntu:GNOME"},
+		{Key: "XDG_SESSION_DESKTOP", Value: "ubuntu"},
+		{Key: "XDG_SESSION_TYPE", Value: "wayland"},
 	}
 	ts := startTestServer(t, server.Config{
 		Backend: server.ExecBackend{Argv: []string{envPath}},
@@ -1002,12 +1026,22 @@ func TestEnvironmentFiltering(t *testing.T) {
 	for _, want := range []string{
 		"TERM=xterm-256color",
 		"COLORTERM=truecolor",
+		"DISPLAY=:0",
 		"LANG=en_US.UTF-8",
 		"LC_ALL=C.UTF-8",
 		"LC_CTYPE=C.UTF-8",
+		"PIPEWIRE_RUNTIME_DIR=/run/user/1000",
+		"PULSE_SERVER=unix:/run/user/1000/pulse/native",
+		"WAYLAND_DISPLAY=/run/user/1000/snap.ubuntu-desktop-session/wayland-0",
+		"XAUTHORITY=/run/user/1000/snap.ubuntu-desktop-session/.mutter-Xwaylandauth.ABC123",
+		"XDG_CURRENT_DESKTOP=ubuntu:GNOME",
+		"XDG_SESSION_DESKTOP=ubuntu",
+		"XDG_SESSION_TYPE=wayland",
 		"KEEP=yes",
 		"HOME=/home/tester",
 		"PATH=/usr/bin:/bin",
+		"XDG_RUNTIME_DIR=/run/user/1000/snap.distrobox",
+		"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output missing %q:\n%s", want, out)
@@ -1016,7 +1050,7 @@ func TestEnvironmentFiltering(t *testing.T) {
 	for _, bad := range []string{
 		"SNAP=", "SNAP_NAME=", "SNAP_USER_DATA=",
 		"LD_PRELOAD=", "LD_LIBRARY_PATH=", "LD_AUDIT=",
-		"TERM=base-term",
+		"TERM=base-term", "DISPLAY=:99",
 	} {
 		if strings.Contains(out, bad) {
 			t.Errorf("output contains forbidden %q:\n%s", bad, out)
@@ -1049,27 +1083,63 @@ func (b *slowBackend) Command(container string) (*exec.Cmd, error) {
 }
 
 func TestBuildChildEnvUnit(t *testing.T) {
-	base := []string{"PATH=/bin", "SNAP_NAME=x", "LD_PRELOAD=/x.so", "TERM=dumb", "bad-entry", "NUL=a\x00b"}
-	env, err := server.BuildChildEnv(base, []protocol.EnvVar{{Key: "TERM", Value: "vt100"}, {Key: "LC_ALL", Value: "C"}})
+	base := []string{
+		"PATH=/bin", "SNAP_NAME=x", "LD_PRELOAD=/x.so", "TERM=dumb",
+		"DISPLAY=:99", "bad-entry", "NUL=a\x00b",
+	}
+	clientEnv := []protocol.EnvVar{
+		{Key: "TERM", Value: "vt100"},
+		{Key: "LC_ALL", Value: "C"},
+		{Key: "DISPLAY", Value: ":0"},
+		{Key: "WAYLAND_DISPLAY", Value: "/run/user/1000/snap.ubuntu-desktop-session/wayland-0"},
+		{Key: "XAUTHORITY", Value: "/run/user/1000/snap.ubuntu-desktop-session/.mutter-Xwaylandauth.ABC123"},
+		{Key: "XDG_SESSION_TYPE", Value: "wayland"},
+		{Key: "XDG_CURRENT_DESKTOP", Value: "ubuntu:GNOME"},
+		{Key: "XDG_SESSION_DESKTOP", Value: "ubuntu"},
+		{Key: "PULSE_SERVER", Value: "unix:/run/user/1000/pulse/native"},
+		{Key: "PIPEWIRE_RUNTIME_DIR", Value: "/run/user/1000"},
+	}
+	env, err := server.BuildChildEnv(base, clientEnv)
 	if err != nil {
 		t.Fatalf("BuildChildEnv: %v", err)
 	}
 	got := strings.Join(env, "\n")
-	for _, want := range []string{"LC_ALL=C", "PATH=/bin", "TERM=vt100"} {
+	for _, want := range []string{
+		"LC_ALL=C", "PATH=/bin", "TERM=vt100", "DISPLAY=:0",
+		"WAYLAND_DISPLAY=/run/user/1000/snap.ubuntu-desktop-session/wayland-0",
+		"XAUTHORITY=/run/user/1000/snap.ubuntu-desktop-session/.mutter-Xwaylandauth.ABC123",
+		"XDG_SESSION_TYPE=wayland", "XDG_CURRENT_DESKTOP=ubuntu:GNOME",
+		"XDG_SESSION_DESKTOP=ubuntu", "PULSE_SERVER=unix:/run/user/1000/pulse/native",
+		"PIPEWIRE_RUNTIME_DIR=/run/user/1000",
+	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("env %q missing %q", got, want)
 		}
+	}
+	if strings.Contains(got, "DISPLAY=:99") {
+		t.Errorf("env %q kept stale base DISPLAY", got)
 	}
 	for _, bad := range []string{"SNAP", "LD_", "bad-entry", "NUL"} {
 		if strings.Contains(got, bad) {
 			t.Errorf("env %q contains forbidden %q", got, bad)
 		}
 	}
-	if _, err := server.BuildChildEnv(base, []protocol.EnvVar{{Key: "LD_PRELOAD", Value: "/x"}}); err == nil {
-		t.Fatal("BuildChildEnv accepted LD_PRELOAD")
+	invalid := [][]protocol.EnvVar{
+		{{Key: "LD_PRELOAD", Value: "/x"}},
+		{{Key: "XDG_RUNTIME_DIR", Value: "/run/user/1000"}},
+		{{Key: "DBUS_SESSION_BUS_ADDRESS", Value: "unix:path=/run/user/1000/bus"}},
+		{{Key: "TERM", Value: "a\x00b"}},
+		{{Key: "TERM", Value: "a\nb"}},
+		{{Key: "WAYLAND_DISPLAY", Value: "wayland-0"}},
+		{{Key: "XAUTHORITY", Value: "relative/.Xauthority"}},
+		{{Key: "PULSE_SERVER", Value: "unix:relative/native"}},
+		{{Key: "DISPLAY", Value: ":0;bad"}},
+		{{Key: "XDG_CURRENT_DESKTOP", Value: "ubuntu:GNOME$bad"}},
 	}
-	if _, err := server.BuildChildEnv(base, []protocol.EnvVar{{Key: "TERM", Value: "a\x00b"}}); err == nil {
-		t.Fatal("BuildChildEnv accepted NUL value")
+	for _, entries := range invalid {
+		if _, err := server.BuildChildEnv(base, entries); err == nil {
+			t.Fatalf("BuildChildEnv accepted invalid entry %+v", entries)
+		}
 	}
 }
 

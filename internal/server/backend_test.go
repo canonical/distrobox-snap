@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/canonical/distrobox-snap/internal/protocol"
 	"github.com/canonical/distrobox-snap/internal/seedimport"
 	"github.com/canonical/distrobox-snap/internal/server"
 )
@@ -106,6 +107,52 @@ func TestDistroboxBackendAutoCreatesMissingContainerOffline(t *testing.T) {
 	for _, call := range calls {
 		if !reflect.DeepEqual(call.env, env) {
 			t.Fatalf("%q env = %q, want %q", call.argv, call.env, env)
+		}
+	}
+}
+
+func TestDistroboxBackendChildEnvIncludesSessionDisplayVars(t *testing.T) {
+	var runner fakeRunner
+	runner.run = func(ctx context.Context, argv []string, commandEnv []string) (server.RunResult, error) {
+		if strings.Join(argv, " ") != "podman container exists ubuntu" {
+			t.Fatalf("unexpected command %q", argv)
+		}
+		return server.RunResult{ExitCode: 0}, nil
+	}
+	clientEnv := []protocol.EnvVar{
+		{Key: "TERM", Value: "xterm-256color"},
+		{Key: "DISPLAY", Value: ":0"},
+		{Key: "WAYLAND_DISPLAY", Value: "/run/user/1000/snap.ubuntu-desktop-session/wayland-0"},
+		{Key: "XAUTHORITY", Value: "/run/user/1000/snap.ubuntu-desktop-session/.mutter-Xwaylandauth.ABC123"},
+		{Key: "XDG_SESSION_TYPE", Value: "wayland"},
+		{Key: "XDG_CURRENT_DESKTOP", Value: "ubuntu:GNOME"},
+		{Key: "XDG_SESSION_DESKTOP", Value: "ubuntu"},
+		{Key: "PULSE_SERVER", Value: "unix:/run/user/1000/pulse/native"},
+		{Key: "PIPEWIRE_RUNTIME_DIR", Value: "/run/user/1000"},
+	}
+	childEnv, err := server.BuildChildEnv([]string{"HOME=/home/alice", "PATH=/usr/bin:/bin"}, clientEnv)
+	if err != nil {
+		t.Fatalf("BuildChildEnv: %v", err)
+	}
+	b := &server.DistroboxBackend{
+		Binary:       "distrobox-wrapper",
+		PodmanBinary: "podman",
+		Env:          []string{"HOME=/home/alice"},
+		Runner:       &runner,
+	}
+	cmd, err := b.CommandWithEnv("ubuntu", childEnv)
+	if err != nil {
+		t.Fatalf("CommandWithEnv: %v", err)
+	}
+	got := mapOf(cmd.Env)
+	for _, e := range clientEnv {
+		if got[e.Key] != e.Value {
+			t.Errorf("child env %s = %q, want %q", e.Key, got[e.Key], e.Value)
+		}
+	}
+	for _, absent := range []string{"XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"} {
+		if _, ok := got[absent]; ok {
+			t.Errorf("child env unexpectedly contains %s", absent)
 		}
 	}
 }

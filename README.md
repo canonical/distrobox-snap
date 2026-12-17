@@ -313,6 +313,34 @@ builds its own library paths.
 `Started` (default `HandshakeTimeout` remains 5s for Hello), so a slow
 first offline container creation does not break the handshake.
 
+## Graphical/audio session environment forwarding
+
+`toolboxd`'s user unit starts before the desktop session environment is
+imported, so its own environment lacks `DISPLAY`, `WAYLAND_DISPLAY`,
+`XAUTHORITY`, `PULSE_SERVER` and related session variables; `toolbox-shell`
+runs with the correct session environment. The protocol allowlist therefore
+forwards `DISPLAY`, `WAYLAND_DISPLAY`, `XAUTHORITY`, `XDG_SESSION_TYPE`,
+`XDG_CURRENT_DESKTOP`, `XDG_SESSION_DESKTOP`, `PULSE_SERVER` and
+`PIPEWIRE_RUNTIME_DIR` from `toolbox-shell` to the `distrobox enter` child.
+
+The client normalizes a relative `WAYLAND_DISPLAY` (`wayland-0`) to an
+absolute path under its own `XDG_RUNTIME_DIR` (for example
+`/run/user/1000/snap.ubuntu-desktop-session/wayland-0`) before sending.
+`XAUTHORITY`, `PULSE_SERVER` (`unix:/run/user/...` or absolute path) and
+`PIPEWIRE_RUNTIME_DIR` must already be absolute. Values are bounded and
+restricted to safe path/charset characters, with no NUL/CR/LF; arbitrary
+variables, `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` are not part of
+the client-forwarded allowlist. The snap wrappers
+(`snapenv.BuildDistroboxEnv`, `BuildToolboxdEnv`, `BuildPodmanEnv`) preserve
+these variables, and upstream Distrobox's
+`containermanager.FilterEnvVars` does not exclude them, so `distrobox enter`
+forwards them via `podman exec --env=KEY=VALUE` into the container. Because
+Distrobox mounts the host `/run/user/<uid>` into the container and `/run/host`
+for the host root, the absolute paths resolve inside the container despite
+the container's `XDG_RUNTIME_DIR` possibly remaining `snap.distrobox`.
+Live verification with `xeyes` and `wev` inside the container remains a V4
+check; `xeyes` works once these variables are present.
+
 ## Build and tests
 
 Host tests (unit + protocol/PTY integration; no snapd or VM needed):
@@ -356,7 +384,11 @@ the full subuid mappings with the patched libsubid) remain V3 items.
   signals.
 - `toolbox-shell` — static client. It checks the protocol version, sends
   terminal size and an allowlisted environment (`TERM`, `COLORTERM`, `LANG`,
-  `LC_*`, capped at 32 entries), puts the local terminal in raw mode,
+  `LC_*`, plus `DISPLAY`, `WAYLAND_DISPLAY`, `XAUTHORITY`, `XDG_SESSION_TYPE`,
+  `XDG_CURRENT_DESKTOP`, `XDG_SESSION_DESKTOP`, `PULSE_SERVER` and
+  `PIPEWIRE_RUNTIME_DIR`; capped at 32 entries). Relative `WAYLAND_DISPLAY` is
+  normalized against the client's `XDG_RUNTIME_DIR`; `XDG_RUNTIME_DIR` and
+  `DBUS_SESSION_BUS_ADDRESS` are not forwarded. It puts the local terminal in raw mode,
   translates `SIGWINCH` into resize messages, forwards `SIGINT`/`SIGQUIT`,
   drains trailing output, restores the terminal on all return paths
   (including fatal signals), and propagates the child exit status.
@@ -481,8 +513,13 @@ slot snap's private runtime directory when started as a snap user service.
   cleanly 0 without side effects.
 - The daemon never emits OSC 777; no systemd cgroup manager or session
   D-Bus is used.
-- Environment allowlist (`TERM`, `COLORTERM`, `LANG`, `LC_*`) validated on
-  both sides and capped at 32 entries client-side; `SNAP*` and `LD_*`
+- Environment allowlist (`TERM`, `COLORTERM`, `LANG`, `LC_*` and session
+  display/audio variables `DISPLAY`, `WAYLAND_DISPLAY`, `XAUTHORITY`,
+  `XDG_SESSION_TYPE`, `XDG_CURRENT_DESKTOP`, `XDG_SESSION_DESKTOP`,
+  `PULSE_SERVER`, `PIPEWIRE_RUNTIME_DIR`) validated on both sides, with
+  key-specific path/charset checks and no NUL/CR/LF; `WAYLAND_DISPLAY` is
+  normalized by the client, and `XDG_RUNTIME_DIR`/`DBUS_SESSION_BUS_ADDRESS`
+  are not forwarded. Capped at 32 entries client-side; `SNAP*` and `LD_*`
   scrubbed from the daemon environment before spawning the child.
 - Bounds on frame size, data chunks, environment entries, terminal size,
   error text, container names, session count and per-frame client write
@@ -522,8 +559,11 @@ go test ./...
 ```
 
 Coverage includes protocol codecs and malformed/truncated frames, handshake
-and version rejection, spawn/exit status, environment allowlist, 32-entry
-cap and `SNAP*`/`LD_*` scrubbing, initial winsize clamping and resize/SIGWINCH
+and version rejection, spawn/exit status, environment allowlist (including
+session display/audio keys, key-specific path/charset validation,
+`WAYLAND_DISPLAY` normalization, forbidden `XDG_RUNTIME_DIR`/`DBUS_*`
+rejection and wrapper/backend propagation), 32-entry cap and
+`SNAP*`/`LD_*` scrubbing, initial winsize clamping and resize/SIGWINCH
 delivery, snap slot socket-path derivation (revisions, `current`, parallel
 instances, argv fallback, explicit `-socket` override), EOF/half-close
 (partial-line two-VEOF, VEOF disabled) and non-canonical handling, signal
@@ -607,6 +647,18 @@ disabled shells and mismatched `SNAP_REAL_HOME`.
   and print no `host-spawn: command not found` warnings. Containers
   created before this snap refresh still carry the old container-side
   profile until recreated or re-initialized.
+- V4/R4f live check: `xeyes` and `wev` inside the toolbox container must
+  receive `DISPLAY`, `WAYLAND_DISPLAY` (absolute normalized path),
+  `XAUTHORITY`, session/desktop variables and audio variables from
+  `toolbox-shell` and connect without manual env injection; verify the
+  container shell's `XDG_RUNTIME_DIR` remains separate from the absolute
+  Wayland/socket paths. `wev` emits `wl_shm#5.create_pool invalid
+  arguments` while staying alive even after env is supplied (`xeyes`
+  works with env). This is a separate Wayland/shm-container issue, not an
+  env-forwarding failure: distrobox already uses `--ipc host` with the
+  host `/run/user/<uid>` bind and the snap/container seccomp policy allows
+  `memfd_create`, so no unrelated shm or Wayland behavior was changed;
+  live `WAYLAND_DEBUG=1`/shm diagnosis remains open.
 - V3 checks that Podman pull/create use the snap-owned policy.json via
   the wrapper HOME override without touching the real hidden home
   config, and that the seed-import helper recovers cleanly from an

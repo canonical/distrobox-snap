@@ -116,9 +116,17 @@ func TestStartRoundTripAndValidation(t *testing.T) {
 		Rows: 24, Cols: 80, XPixel: 800, YPixel: 600,
 		Env: []protocol.EnvVar{
 			{Key: "COLORTERM", Value: "truecolor"},
+			{Key: "DISPLAY", Value: ":0"},
 			{Key: "LANG", Value: "en_US.UTF-8"},
 			{Key: "LC_ALL", Value: "C.UTF-8"},
+			{Key: "PIPEWIRE_RUNTIME_DIR", Value: "/run/user/1000"},
+			{Key: "PULSE_SERVER", Value: "unix:/run/user/1000/pulse/native"},
 			{Key: "TERM", Value: "xterm-256color"},
+			{Key: "WAYLAND_DISPLAY", Value: "/run/user/1000/snap.ubuntu-desktop-session/wayland-0"},
+			{Key: "XAUTHORITY", Value: "/run/user/1000/snap.ubuntu-desktop-session/.mutter-Xwaylandauth.ABC123"},
+			{Key: "XDG_CURRENT_DESKTOP", Value: "ubuntu:GNOME"},
+			{Key: "XDG_SESSION_DESKTOP", Value: "ubuntu"},
+			{Key: "XDG_SESSION_TYPE", Value: "wayland"},
 		},
 	}
 	got, err := protocol.ParseStart(req.Encode())
@@ -147,8 +155,17 @@ func TestStartRoundTripAndValidation(t *testing.T) {
 		{"disallowed LD_PRELOAD", protocol.StartRequest{Rows: 24, Cols: 80, Env: []protocol.EnvVar{{Key: "LD_PRELOAD", Value: "/tmp/x.so"}}}.Encode()},
 		{"disallowed SNAP_NAME", protocol.StartRequest{Rows: 24, Cols: 80, Env: []protocol.EnvVar{{Key: "SNAP_NAME", Value: "x"}}}.Encode()},
 		{"disallowed PATH", protocol.StartRequest{Rows: 24, Cols: 80, Env: []protocol.EnvVar{{Key: "PATH", Value: "/bin"}}}.Encode()},
+		{"disallowed XDG_RUNTIME_DIR", protocol.StartRequest{Rows: 24, Cols: 80, Env: []protocol.EnvVar{{Key: "XDG_RUNTIME_DIR", Value: "/run/user/1000"}}}.Encode()},
+		{"disallowed DBUS_SESSION_BUS_ADDRESS", protocol.StartRequest{Rows: 24, Cols: 80, Env: []protocol.EnvVar{{Key: "DBUS_SESSION_BUS_ADDRESS", Value: "unix:path=/run/user/1000/bus"}}}.Encode()},
 		{"duplicate key", protocol.StartRequest{Rows: 24, Cols: 80, Env: []protocol.EnvVar{{Key: "TERM", Value: "a"}, {Key: "TERM", Value: "b"}}}.Encode()},
 		{"NUL value", protocol.StartRequest{Rows: 24, Cols: 80, Env: []protocol.EnvVar{{Key: "TERM", Value: "a\x00b"}}}.Encode()},
+		{"newline value", protocol.StartRequest{Rows: 24, Cols: 80, Env: []protocol.EnvVar{{Key: "TERM", Value: "a\nb"}}}.Encode()},
+		{"relative WAYLAND_DISPLAY", protocol.StartRequest{Rows: 24, Cols: 80, Env: []protocol.EnvVar{{Key: "WAYLAND_DISPLAY", Value: "wayland-0"}}}.Encode()},
+		{"relative XAUTHORITY", protocol.StartRequest{Rows: 24, Cols: 80, Env: []protocol.EnvVar{{Key: "XAUTHORITY", Value: ".Xauthority"}}}.Encode()},
+		{"relative PULSE_SERVER", protocol.StartRequest{Rows: 24, Cols: 80, Env: []protocol.EnvVar{{Key: "PULSE_SERVER", Value: "unix:pulse/native"}}}.Encode()},
+		{"invalid DISPLAY", protocol.StartRequest{Rows: 24, Cols: 80, Env: []protocol.EnvVar{{Key: "DISPLAY", Value: ":0;x"}}}.Encode()},
+		{"invalid XDG_CURRENT_DESKTOP", protocol.StartRequest{Rows: 24, Cols: 80, Env: []protocol.EnvVar{{Key: "XDG_CURRENT_DESKTOP", Value: "ubuntu:GNOME$bad"}}}.Encode()},
+		{"path traversal WAYLAND_DISPLAY", protocol.StartRequest{Rows: 24, Cols: 80, Env: []protocol.EnvVar{{Key: "WAYLAND_DISPLAY", Value: "/run/user/1000/../wayland-0"}}}.Encode()},
 		{"env count too high", mutate(func(b []byte) []byte {
 			binary.BigEndian.PutUint16(b[8:10], protocol.MaxEnvVars+1)
 			return b
@@ -171,7 +188,17 @@ func TestStartRoundTripAndValidation(t *testing.T) {
 
 func TestFilterClientEnvCap(t *testing.T) {
 	var environ []string
-	environ = append(environ, "TERM=xterm-256color", "COLORTERM=truecolor", "LANG=C.UTF-8")
+	environ = append(environ,
+		"TERM=xterm-256color", "COLORTERM=truecolor", "LANG=C.UTF-8",
+		"DISPLAY=:0",
+		"WAYLAND_DISPLAY=/run/user/1000/snap.ubuntu-desktop-session/wayland-0",
+		"XAUTHORITY=/run/user/1000/snap.ubuntu-desktop-session/.mutter-Xwaylandauth.ABC123",
+		"XDG_SESSION_TYPE=wayland",
+		"XDG_CURRENT_DESKTOP=ubuntu:GNOME",
+		"XDG_SESSION_DESKTOP=ubuntu",
+		"PULSE_SERVER=unix:/run/user/1000/pulse/native",
+		"PIPEWIRE_RUNTIME_DIR=/run/user/1000",
+	)
 	for i := 0; i < 40; i++ {
 		environ = append(environ, "LC_VAR_"+string(rune('A'+i%26))+string(rune('0'+i/26))+"=v")
 	}
@@ -191,7 +218,11 @@ func TestFilterClientEnvCap(t *testing.T) {
 		prev = e.Key
 		seen[e.Key] = e.Value
 	}
-	for _, core := range []string{"TERM", "COLORTERM", "LANG"} {
+	for _, core := range []string{
+		"TERM", "COLORTERM", "LANG", "DISPLAY", "WAYLAND_DISPLAY",
+		"XAUTHORITY", "XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP",
+		"XDG_SESSION_DESKTOP", "PULSE_SERVER", "PIPEWIRE_RUNTIME_DIR",
+	} {
 		if _, ok := seen[core]; !ok {
 			t.Errorf("core variable %s was dropped", core)
 		}
@@ -208,6 +239,16 @@ func TestFilterClientEnv(t *testing.T) {
 		"LC_CTYPE=C.UTF-8",
 		"LC_bad-key=nope",
 		"LC_=empty",
+		"DISPLAY=:0",
+		"WAYLAND_DISPLAY=wayland-0",
+		"XAUTHORITY=/run/user/1000/snap.ubuntu-desktop-session/.mutter-Xwaylandauth.ABC123",
+		"XDG_SESSION_TYPE=wayland",
+		"XDG_CURRENT_DESKTOP=ubuntu:GNOME",
+		"XDG_SESSION_DESKTOP=ubuntu",
+		"PULSE_SERVER=unix:/run/user/1000/pulse/native",
+		"PIPEWIRE_RUNTIME_DIR=/run/user/1000",
+		"XDG_RUNTIME_DIR=/run/user/1000/snap.ubuntu-desktop-session",
+		"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus",
 		"SNAP_NAME=distrobox",
 		"SNAP_USER_DATA=/x",
 		"LD_PRELOAD=/evil.so",
@@ -220,10 +261,83 @@ func TestFilterClientEnv(t *testing.T) {
 	got := protocol.FilterClientEnv(environ)
 	want := []protocol.EnvVar{
 		{Key: "COLORTERM", Value: "truecolor"},
+		{Key: "DISPLAY", Value: ":0"},
 		{Key: "LANG", Value: "en_US.UTF-8"},
 		{Key: "LC_ALL", Value: "C.UTF-8"},
 		{Key: "LC_CTYPE", Value: "C.UTF-8"},
+		{Key: "PIPEWIRE_RUNTIME_DIR", Value: "/run/user/1000"},
+		{Key: "PULSE_SERVER", Value: "unix:/run/user/1000/pulse/native"},
 		{Key: "TERM", Value: "xterm-256color"},
+		{Key: "WAYLAND_DISPLAY", Value: "/run/user/1000/snap.ubuntu-desktop-session/wayland-0"},
+		{Key: "XAUTHORITY", Value: "/run/user/1000/snap.ubuntu-desktop-session/.mutter-Xwaylandauth.ABC123"},
+		{Key: "XDG_CURRENT_DESKTOP", Value: "ubuntu:GNOME"},
+		{Key: "XDG_SESSION_DESKTOP", Value: "ubuntu"},
+		{Key: "XDG_SESSION_TYPE", Value: "wayland"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("FilterClientEnv = %#v, want %#v", got, want)
+	}
+}
+
+func TestFilterClientEnvWaylandNormalizationAndRejection(t *testing.T) {
+	t.Run("relative uses runtime dir", func(t *testing.T) {
+		got := protocol.FilterClientEnv([]string{
+			"XDG_RUNTIME_DIR=/run/user/1000/snap.ubuntu-desktop-session",
+			"WAYLAND_DISPLAY=wayland-0",
+		})
+		want := []protocol.EnvVar{{Key: "WAYLAND_DISPLAY", Value: "/run/user/1000/snap.ubuntu-desktop-session/wayland-0"}}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("FilterClientEnv = %#v, want %#v", got, want)
+		}
+	})
+	t.Run("absolute preserved", func(t *testing.T) {
+		got := protocol.FilterClientEnv([]string{
+			"XDG_RUNTIME_DIR=/run/user/1000/snap.ubuntu-desktop-session",
+			"WAYLAND_DISPLAY=/run/user/1000/wayland-0",
+		})
+		want := []protocol.EnvVar{{Key: "WAYLAND_DISPLAY", Value: "/run/user/1000/wayland-0"}}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("FilterClientEnv = %#v, want %#v", got, want)
+		}
+	})
+	t.Run("relative without absolute runtime dir dropped", func(t *testing.T) {
+		for _, environ := range [][]string{
+			{"WAYLAND_DISPLAY=wayland-0"},
+			{"XDG_RUNTIME_DIR=relative/runtime", "WAYLAND_DISPLAY=wayland-0"},
+			{"XDG_RUNTIME_DIR=/run/user/1000", "WAYLAND_DISPLAY=../wayland-0"},
+		} {
+			if got := protocol.FilterClientEnv(environ); len(got) != 0 {
+				t.Fatalf("FilterClientEnv(%q) = %#v, want no WAYLAND_DISPLAY", environ, got)
+			}
+		}
+	})
+	t.Run("invalid session values dropped", func(t *testing.T) {
+		got := protocol.FilterClientEnv([]string{
+			"DISPLAY=:0;bad",
+			"XAUTHORITY=relative/.Xauthority",
+			"PULSE_SERVER=unix:relative/native",
+			"PIPEWIRE_RUNTIME_DIR=/run/user/1000/../x",
+			"XDG_SESSION_TYPE=wayland\nEVIL",
+			"XDG_CURRENT_DESKTOP=ubuntu:GNOME;bad",
+			"WAYLAND_DISPLAY=/run/user/1000/../wayland-0",
+		})
+		if len(got) != 0 {
+			t.Fatalf("FilterClientEnv = %#v, want all invalid values dropped", got)
+		}
+	})
+}
+
+func TestFilterClientEnvDuplicateLastWins(t *testing.T) {
+	got := protocol.FilterClientEnv([]string{
+		"XDG_RUNTIME_DIR=/run/user/1000",
+		"WAYLAND_DISPLAY=first",
+		"WAYLAND_DISPLAY=second",
+		"DISPLAY=:0",
+		"DISPLAY=:1",
+	})
+	want := []protocol.EnvVar{
+		{Key: "DISPLAY", Value: ":1"},
+		{Key: "WAYLAND_DISPLAY", Value: "/run/user/1000/second"},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("FilterClientEnv = %#v, want %#v", got, want)
@@ -393,12 +507,21 @@ func TestValidateContainerName(t *testing.T) {
 }
 
 func TestValidateEnvKeyValue(t *testing.T) {
-	for _, k := range []string{"TERM", "COLORTERM", "LANG", "LC_ALL", "LC_CTYPE", "LC_1"} {
+	for _, k := range []string{
+		"TERM", "COLORTERM", "LANG", "LC_ALL", "LC_CTYPE", "LC_1",
+		"DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY",
+		"XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP",
+		"PULSE_SERVER", "PIPEWIRE_RUNTIME_DIR",
+	} {
 		if err := protocol.ValidateEnvKey(k); err != nil {
 			t.Fatalf("ValidateEnvKey(%q) = %v", k, err)
 		}
 	}
-	for _, k := range []string{"", "PATH", "HOME", "SNAP_NAME", "LD_PRELOAD", "LC_", "LC_a-b", "LC_é", strings.Repeat("A", protocol.MaxEnvKey+1)} {
+	for _, k := range []string{
+		"", "PATH", "HOME", "SNAP_NAME", "LD_PRELOAD", "LC_", "LC_a-b", "LC_é",
+		"XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "XAUTHLOCALHOSTNAME",
+		strings.Repeat("A", protocol.MaxEnvKey+1),
+	} {
 		if err := protocol.ValidateEnvKey(k); err == nil {
 			t.Fatalf("ValidateEnvKey(%q) unexpectedly succeeded", k)
 		}
@@ -408,9 +531,45 @@ func TestValidateEnvKeyValue(t *testing.T) {
 			t.Fatalf("ValidateEnvValue(%q) = %v", v, err)
 		}
 	}
-	for _, v := range []string{"a\x00b", string([]byte{0xff}), strings.Repeat("a", protocol.MaxEnvValue+1)} {
+	for _, v := range []string{"a\x00b", "a\nb", "a\rb", string([]byte{0xff}), strings.Repeat("a", protocol.MaxEnvValue+1)} {
 		if err := protocol.ValidateEnvValue(v); err == nil {
 			t.Fatalf("ValidateEnvValue(%q) unexpectedly succeeded", v)
+		}
+	}
+	validEntries := []protocol.EnvVar{
+		{Key: "DISPLAY", Value: ":0"},
+		{Key: "DISPLAY", Value: "localhost:10.0"},
+		{Key: "WAYLAND_DISPLAY", Value: "/run/user/1000/snap.ubuntu-desktop-session/wayland-0"},
+		{Key: "XAUTHORITY", Value: "/run/user/1000/snap.ubuntu-desktop-session/.mutter-Xwaylandauth.ABC123"},
+		{Key: "XDG_SESSION_TYPE", Value: "wayland"},
+		{Key: "XDG_CURRENT_DESKTOP", Value: "ubuntu:GNOME"},
+		{Key: "XDG_SESSION_DESKTOP", Value: "ubuntu"},
+		{Key: "PULSE_SERVER", Value: "unix:/run/user/1000/pulse/native"},
+		{Key: "PULSE_SERVER", Value: "/run/user/1000/pulse/native"},
+		{Key: "PIPEWIRE_RUNTIME_DIR", Value: "/run/user/1000"},
+	}
+	for _, e := range validEntries {
+		if err := protocol.ValidateEnvEntry(e.Key, e.Value); err != nil {
+			t.Fatalf("ValidateEnvEntry(%q, %q) = %v", e.Key, e.Value, err)
+		}
+	}
+	invalidEntries := []protocol.EnvVar{
+		{Key: "DISPLAY", Value: ""},
+		{Key: "DISPLAY", Value: ":0 bad"},
+		{Key: "WAYLAND_DISPLAY", Value: "wayland-0"},
+		{Key: "WAYLAND_DISPLAY", Value: "/run/user/1000/../wayland-0"},
+		{Key: "XAUTHORITY", Value: ".Xauthority"},
+		{Key: "XAUTHORITY", Value: "/run/user/1000/.Xauthority;bad"},
+		{Key: "PULSE_SERVER", Value: "unix:pulse/native"},
+		{Key: "PULSE_SERVER", Value: "tcp:127.0.0.1:4713"},
+		{Key: "PIPEWIRE_RUNTIME_DIR", Value: "/run/user/1000/"},
+		{Key: "XDG_SESSION_TYPE", Value: "wayland\nEVIL"},
+		{Key: "XDG_SESSION_DESKTOP", Value: ""},
+		{Key: "XDG_CURRENT_DESKTOP", Value: "ubuntu:GNOME;bad"},
+	}
+	for _, e := range invalidEntries {
+		if err := protocol.ValidateEnvEntry(e.Key, e.Value); err == nil {
+			t.Fatalf("ValidateEnvEntry(%q, %q) unexpectedly succeeded", e.Key, e.Value)
 		}
 	}
 }

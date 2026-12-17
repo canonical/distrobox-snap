@@ -192,10 +192,20 @@ func defaultClientEnv() []string {
 		"COLORTERM=truecolor",
 		"LANG=en_US.UTF-8",
 		"LC_ALL=C.UTF-8",
+		"DISPLAY=:0",
+		"WAYLAND_DISPLAY=wayland-0",
+		"XAUTHORITY=/run/user/0/snap.ubuntu-desktop-session/.mutter-Xwaylandauth.TEST",
+		"XDG_SESSION_TYPE=wayland",
+		"XDG_CURRENT_DESKTOP=ubuntu:GNOME",
+		"XDG_SESSION_DESKTOP=ubuntu",
+		"PULSE_SERVER=unix:/run/user/0/pulse/native",
+		"PIPEWIRE_RUNTIME_DIR=/run/user/0",
 		"SNAP_NAME=client-snap",
 		"LD_PRELOAD=/should-not-pass.so",
+		"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/0/bus",
 		// Strict client snaps see their own private runtime dir; explicit
-		// -socket must win over this default.
+		// -socket must win over this default. It is used only to normalize
+		// relative WAYLAND_DISPLAY and is not forwarded.
 		"XDG_RUNTIME_DIR=/run/user/0/snap.client-runtime",
 	}
 }
@@ -400,12 +410,26 @@ func TestEndToEndRawModeResizeExit(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	out = pc.output()
-	for _, want := range []string{"COLORTERM=truecolor", "LANG=en_US.UTF-8", "LC_ALL=C.UTF-8"} {
+	for _, want := range []string{
+		"COLORTERM=truecolor", "LANG=en_US.UTF-8", "LC_ALL=C.UTF-8",
+		"DISPLAY=:0",
+		"WAYLAND_DISPLAY=/run/user/0/snap.client-runtime/wayland-0",
+		"XAUTHORITY=/run/user/0/snap.ubuntu-desktop-session/.mutter-Xwaylandauth.TEST",
+		"XDG_SESSION_TYPE=wayland",
+		"XDG_CURRENT_DESKTOP=ubuntu:GNOME",
+		"XDG_SESSION_DESKTOP=ubuntu",
+		"PULSE_SERVER=unix:/run/user/0/pulse/native",
+		"PIPEWIRE_RUNTIME_DIR=/run/user/0",
+	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("env output missing %q:\n%s", want, out)
 		}
 	}
-	for _, bad := range []string{"SNAP_NAME=", "SNAP_USER_DATA=", "LD_PRELOAD=", "LD_LIBRARY_PATH="} {
+	for _, bad := range []string{
+		"SNAP_NAME=", "SNAP_USER_DATA=", "LD_PRELOAD=", "LD_LIBRARY_PATH=",
+		"XDG_RUNTIME_DIR=/run/user/0/snap.client-runtime",
+		"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/0/bus",
+	} {
 		if strings.Contains(out, bad) {
 			t.Errorf("env output contains %q:\n%s", bad, out)
 		}

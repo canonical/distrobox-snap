@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"path"
 	"regexp"
 	"sort"
 	"strings"
@@ -99,7 +100,9 @@ func SignalName(sig uint8) string {
 }
 
 var (
-	envKeyRe     = regexp.MustCompile(`^(TERM|COLORTERM|LANG|LC_[A-Za-z0-9_]+)$`)
+	envKeyRe     = regexp.MustCompile(`^(TERM|COLORTERM|LANG|LC_[A-Za-z0-9_]+|DISPLAY|WAYLAND_DISPLAY|XAUTHORITY|XDG_SESSION_TYPE|XDG_CURRENT_DESKTOP|XDG_SESSION_DESKTOP|PULSE_SERVER|PIPEWIRE_RUNTIME_DIR)$`)
+	displayRe    = regexp.MustCompile(`^[A-Za-z0-9._:/+@=-]+$`)
+	sessionRe    = regexp.MustCompile(`^[A-Za-z0-9._:+-]+$`)
 	containerRe  = regexp.MustCompile(`^[a-zA-Z0-9]+([._-][a-zA-Z0-9]+)*$`)
 	utf8ValidStr = func(s string) bool { return utf8.ValidString(s) }
 )
@@ -123,8 +126,104 @@ func ValidateEnvValue(value string) error {
 	if strings.IndexByte(value, 0) >= 0 {
 		return fmt.Errorf("environment value contains NUL")
 	}
+	if strings.ContainsAny(value, "\r\n") {
+		return fmt.Errorf("environment value contains a newline")
+	}
 	if !utf8ValidStr(value) {
 		return fmt.Errorf("environment value is not valid UTF-8")
+	}
+	return nil
+}
+
+func validAbsolutePathValue(value string) bool {
+	if value == "" || !strings.HasPrefix(value, "/") || path.Clean(value) != value {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+			continue
+		}
+		switch c {
+		case '/', '.', '_', '-', '+', '@', '%', ':', '=', ',':
+			continue
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func validRelativeWaylandPath(value string) bool {
+	if value == "" {
+		return false
+	}
+	for _, part := range strings.Split(value, "/") {
+		if part == "" || part == "." || part == ".." {
+			return false
+		}
+		for i := 0; i < len(part); i++ {
+			c := part[i]
+			if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+				continue
+			}
+			switch c {
+			case '.', '_', '-', '+', '@', '%', ':', '=', ',':
+				continue
+			default:
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func normalizeWaylandDisplay(value, runtimeDir string) (string, error) {
+	if value == "" {
+		return "", errors.New("WAYLAND_DISPLAY is empty")
+	}
+	if strings.HasPrefix(value, "/") {
+		return value, nil
+	}
+	if !validRelativeWaylandPath(value) {
+		return "", errors.New("invalid relative WAYLAND_DISPLAY")
+	}
+	if !validAbsolutePathValue(runtimeDir) {
+		return "", errors.New("relative WAYLAND_DISPLAY requires an absolute client XDG_RUNTIME_DIR")
+	}
+	return path.Join(runtimeDir, value), nil
+}
+
+// ValidateEnvEntry checks an allowlisted environment key and its
+// key-specific value constraints.
+func ValidateEnvEntry(key, value string) error {
+	if err := ValidateEnvKey(key); err != nil {
+		return err
+	}
+	if err := ValidateEnvValue(value); err != nil {
+		return err
+	}
+	switch key {
+	case "DISPLAY":
+		if value == "" || !displayRe.MatchString(value) {
+			return fmt.Errorf("environment value for DISPLAY is invalid")
+		}
+	case "WAYLAND_DISPLAY", "XAUTHORITY", "PIPEWIRE_RUNTIME_DIR":
+		if !validAbsolutePathValue(value) {
+			return fmt.Errorf("environment value for %s must be an absolute path", key)
+		}
+	case "PULSE_SERVER":
+		pulsePath := value
+		if strings.HasPrefix(pulsePath, "unix:") {
+			pulsePath = strings.TrimPrefix(pulsePath, "unix:")
+		}
+		if !validAbsolutePathValue(pulsePath) {
+			return fmt.Errorf("environment value for PULSE_SERVER must be an absolute unix socket path")
+		}
+	case "XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP":
+		if value == "" || !sessionRe.MatchString(value) {
+			return fmt.Errorf("environment value for %s is invalid", key)
+		}
 	}
 	return nil
 }
@@ -164,12 +263,20 @@ func SanitizeErrorText(text string) string {
 }
 
 // FilterClientEnv extracts allowlisted variables from an environment slice.
-// Invalid and non-allowlisted variables are skipped. The result is sorted by
-// key and duplicates are resolved last-wins, matching normal environment rules.
-// At most MaxEnvVars variables are returned: the core variables (TERM,
-// COLORTERM, LANG) are always kept, and LC_* keys are included in sorted order
-// up to the limit.
+// Invalid and non-allowlisted variables are skipped. Relative WAYLAND_DISPLAY
+// values are normalized against the client's XDG_RUNTIME_DIR before sending;
+// XDG_RUNTIME_DIR itself is not forwarded. The result is sorted by key and
+// duplicates are resolved last-wins, matching normal environment rules. At
+// most MaxEnvVars variables are returned: allowlisted non-LC variables (core
+// terminal, session display and audio variables) are kept first, and LC_*
+// keys are included in sorted order up to the limit.
 func FilterClientEnv(environ []string) []EnvVar {
+	runtimeDir := ""
+	for _, entry := range environ {
+		if key, val, ok := strings.Cut(entry, "="); ok && key == "XDG_RUNTIME_DIR" {
+			runtimeDir = val
+		}
+	}
 	filtered := make(map[string]string)
 	for _, entry := range environ {
 		i := strings.IndexByte(entry, '=')
@@ -177,7 +284,17 @@ func FilterClientEnv(environ []string) []EnvVar {
 			continue
 		}
 		key, val := entry[:i], entry[i+1:]
-		if ValidateEnvKey(key) != nil || ValidateEnvValue(val) != nil {
+		if ValidateEnvKey(key) != nil {
+			continue
+		}
+		if key == "WAYLAND_DISPLAY" {
+			normalized, err := normalizeWaylandDisplay(val, runtimeDir)
+			if err != nil {
+				continue
+			}
+			val = normalized
+		}
+		if ValidateEnvEntry(key, val) != nil {
 			continue
 		}
 		filtered[key] = val
@@ -288,10 +405,7 @@ func ParseStart(p []byte) (StartRequest, error) {
 		off += keyLen
 		val := string(p[off : off+valLen])
 		off += valLen
-		if err := ValidateEnvKey(key); err != nil {
-			return StartRequest{}, invalidf("Start environment: %v", err)
-		}
-		if err := ValidateEnvValue(val); err != nil {
+		if err := ValidateEnvEntry(key, val); err != nil {
 			return StartRequest{}, invalidf("Start environment %s: %v", key, err)
 		}
 		if _, dup := seen[key]; dup {
