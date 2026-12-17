@@ -8,9 +8,10 @@ description: |
   unprivileged user namespaces with native overlayfs and pasta
   networking; no host-root daemon is used.
 
-  This is the initial packaging skeleton: the rootless-container snapd
-  interface and the toolboxd user daemon are not included yet, so the
-  snap is graded devel until those layers land and are verified in a VM.
+  This is still a packaging skeleton: the rootless-container interface
+  is wired up for container runtime policy, while the toolboxd user
+  daemon and toolbox interface are not included yet, so the snap stays
+  graded devel until those layers land and are verified in a VM.
 confinement: strict
 grade: devel
 
@@ -26,14 +27,16 @@ apps:
   distrobox:
     command: bin/distrobox-wrapper
     plugs:
-      # The container policy (mount/capability/seccomp/AppArmor child
-      # profile) will become a separate rootless-container plug attached
-      # to this app and to the future toolboxd app.  Existing plugs match
-      # the C1 spike baseline.
+      # rootless-container supplies the super-privileged container
+      # runtime policy (mount/capability/seccomp and the nested
+      # snap.<instance>.<app>//container AppArmor profile). home,
+      # network and network-bind remain needed by Podman/Distrobox.
+      # Keep these plugs off toolbox-shell and attach rootless-container
+      # to the future toolboxd app separately when that daemon lands.
       - home
       - network
       - network-bind
-      - userns
+      - rootless-container
   toolbox-shell:
     command: bin/toolbox-shell
 

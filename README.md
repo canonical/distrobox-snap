@@ -5,8 +5,9 @@ environment: rootless Podman with Distrobox v2, wrapped for strict snap
 confinement using the C1 configuration (native overlayfs, pasta,
 `cgroupfs`, host file-capped uidmap helpers, nested container AppArmor
 profile). It also carries the P1a `toolboxd`/`toolbox-shell` protocol
-implementation; the user daemon and the snapd interfaces (`rootless-container`,
-`toolbox`) are follow-up work.
+implementation; the user daemon and the `toolbox` snapd interface are
+follow-up work. The `distrobox` app uses the `rootless-container` snapd
+interface for container runtime policy.
 
 ## Repository layout
 
@@ -26,7 +27,8 @@ implementation; the user daemon and the snapd interfaces (`rootless-container`,
 - `internal/crunwrap` — crun wrapper profile resolution and OCI config
   rewriting.
 - `snap/snapcraft.yaml` — snapcraft recipe (`core26`, strict, amd64 +
-  arm64, `grade: devel` while the interfaces/daemon are missing).
+  arm64, `grade: devel` while the daemon and toolbox interface are still
+  missing).
 - `snap/patches/distrobox-v2-snap.patch` — minimal upstream patch for
   refresh-stable executable paths, offline icon generation, unreadable
   optional config files, and scrubbing snap paths/env vars from container
@@ -80,9 +82,11 @@ wrapper writes:
   (so container bind mounts stay valid across refreshes and helper
   updates are picked up).
 
-The `distrobox` app plugs `home`, `network`, `network-bind` and `userns`.
-The future `rootless-container` plug (C1 policy) is not declared yet; it
-will be attached to the `distrobox` app and the future `toolboxd` app.
+The `distrobox` app plugs `home`, `network`, `network-bind` and
+`rootless-container` (the super-privileged C1 container policy,
+replacing plain `userns`). The `toolbox-shell` app deliberately has no
+container privileges. The future `toolboxd` app will also need its own
+`rootless-container` plug.
 Do not enable Podman's systemd cgroup manager: C1 showed D-Bus
 `StartTransientUnit` is a sandbox escape.
 
@@ -109,8 +113,8 @@ env -u no_proxy -u NO_PROXY snapcraft pack
 
 The built snap lands in the repo root; inspect it with `unsquashfs -l`
 or `unsquashfs`. Runtime VM checks (rootless container creation under
-strict confinement with the future `rootless-container` interface) are
-deferred to R4/V3.
+strict confinement with the `rootless-container` interface) are deferred
+to R4/V3.
 
 ## Components
 
@@ -289,15 +293,15 @@ path setup.
 
 ## Not covered (R4 / V3)
 
-- Strict VM runtime checks of Distrobox v2 containers with the future
-  `rootless-container` snapd interface (C1 policy and seccomp delta).
+- Strict VM runtime checks of Distrobox v2 containers with the
+  `rootless-container` snapd interface (C2 policy and seccomp delta).
 - `toolboxd` user service, auto-creation of the default container and
   terminal integration (Ptyxis, OSC 777).
 - Host desktop entry/icon visibility: the wrapper keeps XDG config/data
   under `$SNAP_USER_COMMON` because the strict home interface denies
   top-level hidden home directories; exporting entries/icons to the host
   desktop needs future interface work.
-- Preseeded read-only image store, hostfs uidmap symlink provisioning and
-  `rootless-container` plug wiring.
+- Preseeded read-only image store and VM verification of the hostfs
+  uidmap symlinks under the `rootless-container` policy.
 - `arm64` package availability and VM verification (recipe declares arm64
   with the same stage-packages).
