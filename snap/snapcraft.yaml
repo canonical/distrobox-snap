@@ -202,6 +202,7 @@ parts:
       - podman
       - conmon
       - crun
+      - fuse-overlayfs
       - passt
       - catatonit
       - netavark
@@ -221,6 +222,16 @@ parts:
       # Use crun only; drop a fallback runc binary if the resolver pulled it.
       rm -f "${CRAFT_PART_INSTALL}/usr/sbin/runc" \
             "${CRAFT_PART_INSTALL}/usr/bin/runc"
+      # fuse-overlayfs is staged for the read-only additional image store
+      # path (R2). It only needs libfuse3; drop fuse3's setuid fusermount3
+      # helper and legacy mount helpers because rootless fuse-overlayfs
+      # mounts directly from the user namespace (no setuid helper in snap).
+      rm -f "${CRAFT_PART_INSTALL}/usr/bin/fusermount3" \
+            "${CRAFT_PART_INSTALL}/usr/bin/fusermount" \
+            "${CRAFT_PART_INSTALL}/usr/sbin/mount.fuse3" \
+            "${CRAFT_PART_INSTALL}/usr/sbin/mount.fuse" \
+            "${CRAFT_PART_INSTALL}/etc/fuse.conf"
+      rm -rf "${CRAFT_PART_INSTALL}/usr/share/initramfs-tools"
       # libsubid comes from the patched-libsubid part, not the archive
       # libsubid5 package pulled by podman; drop the unpatched copies so
       # the patched library cannot be shadowed or collide at staging.

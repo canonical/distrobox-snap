@@ -77,13 +77,18 @@ The patch makes these upstream v2 behaviors snap-safe:
 ## Podman stack and confinement configuration
 
 `snap/snapcraft.yaml` stages `podman`, `conmon`, `crun`, `passt`,
-`catatonit`, `netavark`, `aardvark-dns`, `golang-github-containers-common`
-and `ca-certificates` from the core26 archive. `fuse-overlayfs` is not
-staged (native overlayfs works) and `uidmap` binaries are explicitly
-excluded; the wrapper links `/var/lib/snapd/hostfs/usr/bin/newuidmap`
-and `newgidmap` (file-capped host helpers) into `$SNAP_USER_COMMON/bin`.
-Docs, manuals, completions, systemd units, `podman-testing`, `quadlet`,
-netavark's connection tester and the apt-pulled CNI plugins are pruned.
+`catatonit`, `netavark`, `aardvark-dns`, `fuse-overlayfs`,
+`golang-github-containers-common` and `ca-certificates` from the core26
+archive. `uidmap` binaries are explicitly excluded; the wrapper links
+`/var/lib/snapd/hostfs/usr/bin/newuidmap` and `newgidmap` (file-capped
+host helpers) into `$SNAP_USER_COMMON/bin`. `fuse-overlayfs` is needed
+for the R2 read-only root-owned additional image store path (native
+rootless overlay fails there); `fuse3`'s setuid `fusermount3` and legacy
+mount helpers are removed, keeping only the necessary `libfuse3` library
+because rootless `fuse-overlayfs` mounts directly from the user
+namespace. Docs, manuals, completions, systemd units, `podman-testing`,
+`quadlet`, netavark's connection tester and the apt-pulled CNI plugins
+are pruned.
 
 The archive `libsubid5` opens `/etc/subuid` and `/etc/subgid` with
 `O_NOFOLLOW` and rejects Ubuntu Core's symlinks to the writable
@@ -103,8 +108,18 @@ On revision change (stamp file under `$SNAP_USER_COMMON`) the distrobox
 wrapper writes:
 
 - `$SNAP_USER_COMMON/.config/containers/storage.conf` — overlay driver,
-  `skip_mount_home = "true"`, `runroot`/`graphroot` under
-  `$SNAP_USER_COMMON` so containers survive refreshes.
+  `runroot`/`graphroot` under `$SNAP_USER_COMMON` so containers survive
+  refreshes, `skip_mount_home = "true"`, `force_mask = "shared"`, and
+  `mount_program = "/snap/<instance>/current/usr/bin/fuse-overlayfs"`
+  (stable across refreshes). When a populated read-only store exists at
+  `/var/lib/containers/storage` (checked via
+  `overlay-images/images.json`), `[storage.options]` adds
+  `additionalimagestores = ["/var/lib/containers/storage"]`; a missing
+  or empty store is omitted so the local CLI works before the seeded
+  image appears. Store presence is part of the provisioning stamp, so
+  config regenerates when it appears/disappears and on revision changes
+  (revisioned containers.conf paths update while the fuse-overlayfs
+  mount_program and patched libsubid library order stay stable).
 - `$SNAP_USER_COMMON/.config/containers/apps/<app>/containers.conf` —
   `keyring = false`, `runtime = "crun"` mapped to
   `$SNAP/bin/crun-wrapper-<app>`, `default_rootless_network_cmd`/
@@ -381,7 +396,9 @@ SIGTERM, cancelable stdin pump including fds above `FD_SETSIZE`, local
 `SIGWINCH` translation, and trailing output/exit-code propagation.
 
 Wrapper coverage additionally includes containers/storage config
-generation, revision-change regeneration, per-app config isolation,
+generation (fuse-overlayfs mount_program, force_mask, conditional
+additionalimagestores and regeneration when the store appears or
+disappears), revision-change regeneration, per-app config isolation,
 `SNAP_*`/`LD_*`/`DBX_*`/`CONTAINERS_*` env scrubbing, stable
 `DISTROBOX_PATH` and helper-script paths, crun wrapper path/profile
 resolution (including parallel instances and `toolboxd`), OCI config
@@ -418,6 +435,18 @@ greeter/wizard names/homes, disabled shells and mismatched
   `libsubid.so.5` and reports/uses the full subordinate-ID mappings
   (`0 1000 1` plus the `65536` range) for `podman info`, pause and
   container creation.
+- Strict-snap fuse-overlayfs checks: the current `rootless-container`
+  interface has no `/dev/fuse rw,` AppArmor rule and no udev/device-cgroup
+  fuse tag (`KERNEL=="fuse"`), and its mount rule only allows fstype
+  `overlay,tmpfs,proc,sysfs,devpts,mqueue,cgroup2` to
+  `@{HOME}/snap/@{SNAP_INSTANCE_NAME}/**`. `fuse-overlayfs` mounts with
+  fstype `fuse.fuse-overlayfs` (direct mount syscall with options
+  including `nodev`/`noatime`), so the interface needs `/dev/fuse rw,`,
+  a fuse udev/device-cgroup rule, and a mount rule allowing
+  `fuse.*`/`fuse.fuse-overlayfs` to the snap storage paths (and runtime
+  target if FUSE mounts ever land there). libfuse also invokes
+  `/bin/mount -i -f` after a direct mount to update mtab; check the strict
+  profile denial and whether it is harmless or needs a scoped rule.
 - Terminal integration (Ptyxis, OSC 777 emitted by the container shell
   environment).
 - Host desktop entry/icon visibility: the wrapper keeps XDG config/data
