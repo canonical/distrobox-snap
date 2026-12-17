@@ -652,3 +652,198 @@ func TestBuildToolboxdEnvSanitizesOverrides(t *testing.T) {
 		t.Fatalf("TERM = %q", m["TERM"])
 	}
 }
+
+func TestProfilePathsSlugsAndLabels(t *testing.T) {
+	env := testEnv(t, "toolboxd")
+	if got, want := env.ProfileConfigPath(), filepath.Join(env.UserCommon, "config", "toolbox-profile.json"); got != want {
+		t.Fatalf("ProfileConfigPath = %q, want %q", got, want)
+	}
+	slug1, err := SlugForContainer("ubuntu")
+	if err != nil {
+		t.Fatal(err)
+	}
+	slug2, err := SlugForContainer("Ubuntu")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ValidSlug(slug1) || !ValidSlug(slug2) || slug1 == slug2 {
+		t.Fatalf("slugs not safe/collision-safe: %q %q", slug1, slug2)
+	}
+	if strings.ContainsAny(slug1, " ._") {
+		t.Fatalf("slug contains unsafe characters: %q", slug1)
+	}
+	if strings.Contains(slug1, "..") || strings.HasPrefix(slug1, "-") || strings.HasSuffix(slug1, "-") {
+		t.Fatalf("unsafe slug %q", slug1)
+	}
+	for _, bad := range []string{"", "Upper", "with space", "a/b", "../x", "-lead", "trail-", strings.Repeat("a", 65)} {
+		if ValidSlug(bad) {
+			t.Errorf("ValidSlug accepted %q", bad)
+		}
+	}
+	if _, err := SlugForContainer("bad;name"); err == nil {
+		t.Error("SlugForContainer accepted invalid container name")
+	}
+	dir, err := env.ContainerDir("ubuntu")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := filepath.Join(env.ContainersDir(), "ubuntu"); dir != want {
+		t.Fatalf("ContainerDir = %q, want exact-name %q", dir, want)
+	}
+	if p, _ := env.ContainerProfilePath("ubuntu"); p != filepath.Join(dir, "profile.json") {
+		t.Fatalf("ContainerProfilePath = %q", p)
+	}
+	if h, _ := env.ContainerHomePath("ubuntu"); h != filepath.Join(env.HomesDir(), slug1) {
+		t.Fatalf("ContainerHomePath = %q", h)
+	}
+	if r, _ := env.ContainerRuntimePath("ubuntu"); r != filepath.Join(env.RuntimesDir(), slug1) {
+		t.Fatalf("ContainerRuntimePath = %q", r)
+	}
+
+	for _, kind := range []string{"isolated", "classic"} {
+		labels, err := LabelsForProfile(kind)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := map[string]string{
+			"manager":                       "distrobox",
+			"distrobox.version":             "2",
+			"distrobox.unshare_groups":      "0",
+			"distrobox.snap.profile":        kind,
+			"distrobox.snap.profile.schema": "1",
+		}
+		for k, v := range want {
+			if labels[k] != v {
+				t.Errorf("%s label %s = %q, want %q", kind, k, labels[k], v)
+			}
+		}
+		args, err := LabelArgsForProfile(kind)
+		if err != nil {
+			t.Fatal(err)
+		}
+		again, _ := LabelArgsForProfile(kind)
+		if strings.Join(args, "\x00") != strings.Join(again, "\x00") {
+			t.Fatalf("LabelArgsForProfile not deterministic: %v vs %v", args, again)
+		}
+		joined := strings.Join(args, " ")
+		for _, wantArg := range []string{
+			"--label manager=distrobox",
+			"--label distrobox.version=2",
+			"--label distrobox.unshare_groups=0",
+			"--label distrobox.snap.profile=" + kind,
+			"--label distrobox.snap.profile.schema=1",
+		} {
+			if !strings.Contains(joined, wantArg) {
+				t.Errorf("label args %q missing %q", joined, wantArg)
+			}
+		}
+	}
+	if _, err := LabelsForProfile("bogus"); err == nil {
+		t.Error("LabelsForProfile accepted invalid profile")
+	}
+}
+
+func TestProvisionEnsuresDefaultProfileConfig(t *testing.T) {
+	env := testEnv(t, "toolboxd")
+	if _, err := Provision(env); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(env.ProfileConfigPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"version": 1`, `"default_profile": "isolated"`, `"network": "pasta"`, `"mode": "proxy"`} {
+		if !strings.Contains(string(data), want) {
+			t.Fatalf("default profile missing %q:\n%s", want, data)
+		}
+	}
+	// Custom profile must never be overwritten by provisioning or refresh.
+	custom := []byte(`{"version":1,"default_profile":"classic"}`)
+	if err := os.WriteFile(env.ProfileConfigPath(), custom, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env.Revision = "x9"
+	env.SnapRoot = filepath.Join(filepath.Dir(env.SnapRoot), "snaproot9")
+	if err := os.MkdirAll(filepath.Join(env.SnapRoot, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range helperScripts {
+		if err := os.WriteFile(filepath.Join(env.SnapRoot, "bin", name), []byte("#!/bin/sh\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, path := range []string{
+		filepath.Join(env.SnapRoot, "etc", "containers", "policy.json"),
+		filepath.Join(env.SnapRoot, "etc", "containers", "registries.conf"),
+		filepath.Join(env.SnapRoot, "usr", "share", "containers", "seccomp.json"),
+	} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("{}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := Provision(env); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.ReadFile(env.ProfileConfigPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != string(custom) {
+		t.Fatalf("provision overwrote custom profile: %s", after)
+	}
+}
+
+func TestBuildIsolatedPodmanEnvRemovesSecrets(t *testing.T) {
+	env := testEnv(t, "toolboxd")
+	base := []string{
+		"PATH=/usr/bin:/bin",
+		"HOME=" + env.RealHome,
+		"USER=alice",
+		"XDG_RUNTIME_DIR=/run/user/1000/snap.distrobox",
+		"DISTROBOX_SNAP_APP=toolboxd",
+		"CONTAINERS_CONF=/old",
+		"LD_PRELOAD=/evil.so",
+		"LD_LIBRARY_PATH=/bad",
+		"SNAP=/snap/distrobox/x1",
+		"SNAP_REAL_HOME=/home/alice",
+		"SSH_AUTH_SOCK=/run/user/1000/openssh_agent",
+		"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus",
+		"SYSTEMD_EXEC_PID=1",
+		"XDG_ACTIVATION_TOKEN=secret",
+		"ARBITRARY_SECRET=value",
+		"TERM=xterm",
+		"LANG=C.UTF-8",
+		"LC_ALL=C.UTF-8",
+	}
+	m := mapFromSlice(BuildIsolatedPodmanEnv(base, env))
+	for _, gone := range []string{
+		"SSH_AUTH_SOCK", "DBUS_SESSION_BUS_ADDRESS", "SYSTEMD_EXEC_PID",
+		"XDG_ACTIVATION_TOKEN", "ARBITRARY_SECRET", "SNAP", "SNAP_REAL_HOME",
+		"LD_PRELOAD",
+	} {
+		if _, ok := m[gone]; ok {
+			t.Errorf("%s leaked into isolated podman env: %q", gone, m[gone])
+		}
+	}
+	if m["HOME"] != env.UserCommon {
+		t.Errorf("HOME = %q, want podman wrapper HOME %q", m["HOME"], env.UserCommon)
+	}
+	if m["DISTROBOX_SNAP_APP"] != "toolboxd" {
+		t.Errorf("DISTROBOX_SNAP_APP = %q", m["DISTROBOX_SNAP_APP"])
+	}
+	if m["XDG_RUNTIME_DIR"] != "/run/user/1000/snap.distrobox" {
+		t.Errorf("XDG_RUNTIME_DIR = %q", m["XDG_RUNTIME_DIR"])
+	}
+	if m["CONTAINERS_CONF"] != env.ContainersConfPath() {
+		t.Errorf("CONTAINERS_CONF = %q", m["CONTAINERS_CONF"])
+	}
+	if m["LD_LIBRARY_PATH"] != SnapshotLibraryPath(env.SnapRoot) {
+		t.Errorf("LD_LIBRARY_PATH = %q, want staged %q", m["LD_LIBRARY_PATH"], SnapshotLibraryPath(env.SnapRoot))
+	}
+	if m["TERM"] != "xterm" || m["LANG"] != "C.UTF-8" || m["LC_ALL"] != "C.UTF-8" {
+		t.Errorf("safe base variables lost: %+v", m)
+	}
+}

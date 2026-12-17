@@ -612,7 +612,12 @@ func startPTYCommand(cmd *exec.Cmd, env []string, ws pty.Winsize) (*os.File, err
 		_ = slave.Close()
 		return nil, err
 	}
-	cmd.Env = env
+	// A backend may return a pre-sanitized process environment (isolated
+	// profile exec uses a strict allowlist); only fall back to the session
+	// environment when the backend did not set one.
+	if len(cmd.Env) == 0 {
+		cmd.Env = env
+	}
 	cmd.Stdin = slave
 	cmd.Stdout = slave
 	cmd.Stderr = slave

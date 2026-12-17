@@ -118,11 +118,14 @@ func main() {
 				fmt.Fprintln(os.Stderr, "toolboxd: seed-import socket path unavailable (XDG_RUNTIME_DIR unset)")
 				os.Exit(1)
 			}
+			snapEnv := env
 			db := &server.DistroboxBackend{
-				Binary:       *distrobox,
-				PodmanBinary: *podman,
-				Image:        *image,
-				Env:          baseEnv,
+				Binary:            *distrobox,
+				PodmanBinary:      *podman,
+				Image:             *image,
+				Env:               baseEnv,
+				SnapEnv:           &snapEnv,
+				ProfileConfigPath: env.ProfileConfigPath(),
 				// Snapd's user unit starts us with WorkingDirectory=/var/snap/...
 				// Distrobox uses the inherited cwd as podman --workdir; run
 				// "distrobox enter" from the validated desktop user's home so

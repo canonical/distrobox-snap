@@ -4,13 +4,19 @@ package snapenv
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/canonical/distrobox-snap/internal/profile"
+	"github.com/canonical/distrobox-snap/internal/protocol"
 )
 
 const (
@@ -22,6 +28,22 @@ const (
 	// provisionSchema is bumped when generated config semantics change so
 	// existing snap user data is refreshed on the next wrapper run.
 	provisionSchema = "3"
+
+	// DefaultToolboxImage is the fixed offline image seeded by
+	// ubuntu-toolbox-seed and used for the default toolbox container.
+	DefaultToolboxImage = "localhost/ubuntu-toolbox:26.04"
+
+	// Container labels. manager/distrobox.version/distrobox.unshare_groups
+	// keep upstream Distrobox list/rm compatibility. The snap labels record
+	// the effective profile and schema for new containers.
+	LabelManager             = "manager"
+	LabelManagerDistrobox    = "distrobox"
+	LabelDistroboxVersion    = "distrobox.version"
+	LabelDistroboxVersionVal = "2"
+	LabelUnshareGroups       = "distrobox.unshare_groups"
+	LabelProfile             = "distrobox.snap.profile"
+	LabelProfileSchema       = "distrobox.snap.profile.schema"
+	ProfileSchemaVersion     = "1"
 )
 
 // Env describes the snap runtime paths for one user.
@@ -71,6 +93,153 @@ func (e Env) IconsDir() string {
 
 func (e Env) GraphRoot() string {
 	return filepath.Join(e.UserCommon, ".local", "share", "containers", "storage")
+}
+
+// ProfileConfigPath is the versioned user toolbox profile configuration.
+func (e Env) ProfileConfigPath() string {
+	return filepath.Join(e.UserCommon, "config", "toolbox-profile.json")
+}
+
+// ContainersDir holds per-container profile snapshots (containers/<slug>).
+func (e Env) ContainersDir() string {
+	return filepath.Join(e.UserCommon, "containers")
+}
+
+// HomesDir holds private isolated container homes (homes/<slug>).
+func (e Env) HomesDir() string {
+	return filepath.Join(e.UserCommon, "homes")
+}
+
+// RuntimesDir holds per-container private runtime directories
+// (runtime/<slug>), mounted at /run/user/<uid> inside isolated containers.
+func (e Env) RuntimesDir() string {
+	return filepath.Join(e.UserCommon, "runtime")
+}
+
+var slugRe = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$`)
+
+// ValidSlug reports whether s is a safe lowercase path component.
+func ValidSlug(s string) bool {
+	return len(s) > 0 && len(s) <= 64 && slugRe.MatchString(s)
+}
+
+// SlugForContainer derives a collision-safe path component for a container
+// name. The readable sanitized prefix is always followed by a hash of the
+// exact container name so distinct names (including case/character variants)
+// never collide.
+func SlugForContainer(container string) (string, error) {
+	if err := protocol.ValidateContainerName(container); err != nil {
+		return "", err
+	}
+	var b strings.Builder
+	for _, r := range strings.ToLower(container) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	base := strings.Trim(b.String(), "-")
+	for strings.Contains(base, "--") {
+		base = strings.ReplaceAll(base, "--", "-")
+	}
+	if base == "" {
+		base = "container"
+	}
+	if len(base) > 40 {
+		base = strings.TrimRight(base[:40], "-")
+	}
+	sum := sha256.Sum256([]byte(container))
+	slug := base + "-" + hex.EncodeToString(sum[:6])
+	if !ValidSlug(slug) {
+		return "", fmt.Errorf("cannot derive valid slug for container %q", container)
+	}
+	return slug, nil
+}
+
+func (e Env) containerSlug(container string) (string, error) {
+	return SlugForContainer(container)
+}
+
+// ContainerDir is the per-container snapshot directory. Container names are
+// already path-safe (validated by protocol.ValidateContainerName: no slash,
+// no spaces, not "." or ".."), so the exact name keeps snapshots readable
+// for a future Settings UI and collision-free.
+func (e Env) ContainerDir(container string) (string, error) {
+	if err := protocol.ValidateContainerName(container); err != nil {
+		return "", err
+	}
+	return filepath.Join(e.ContainersDir(), container), nil
+}
+
+// ContainerProfilePath is the per-container profile snapshot path.
+func (e Env) ContainerProfilePath(container string) (string, error) {
+	dir, err := e.ContainerDir(container)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "profile.json"), nil
+}
+
+// ContainerHomePath is the private host home directory for an isolated
+// container (mounted at /home/<user>).
+func (e Env) ContainerHomePath(container string) (string, error) {
+	slug, err := e.containerSlug(container)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(e.HomesDir(), slug), nil
+}
+
+// ContainerRuntimePath is the private host runtime directory for an isolated
+// container (mounted at /run/user/<uid>).
+func (e Env) ContainerRuntimePath(container string) (string, error) {
+	slug, err := e.containerSlug(container)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(e.RuntimesDir(), slug), nil
+}
+
+// BaseLabels returns the labels required for upstream Distrobox list/rm
+// recognition.
+func BaseLabels() map[string]string {
+	return map[string]string{
+		LabelManager:          LabelManagerDistrobox,
+		LabelDistroboxVersion: LabelDistroboxVersionVal,
+		LabelUnshareGroups:    "0",
+	}
+}
+
+// LabelsForProfile returns all labels for a newly created container of the
+// given profile.
+func LabelsForProfile(kind string) (map[string]string, error) {
+	if kind != profile.ProfileIsolated && kind != profile.ProfileClassic {
+		return nil, fmt.Errorf("invalid profile %q", kind)
+	}
+	labels := BaseLabels()
+	labels[LabelProfile] = kind
+	labels[LabelProfileSchema] = ProfileSchemaVersion
+	return labels, nil
+}
+
+// LabelArgsForProfile returns deterministic podman --label arguments for a
+// container of the given profile.
+func LabelArgsForProfile(kind string) ([]string, error) {
+	labels, err := LabelsForProfile(kind)
+	if err != nil {
+		return nil, err
+	}
+	keys := make([]string, 0, len(labels))
+	for k := range labels {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	args := make([]string, 0, len(keys)*2)
+	for _, k := range keys {
+		args = append(args, "--label", k+"="+labels[k])
+	}
+	return args, nil
 }
 
 func (e Env) RunRoot() string {
@@ -486,6 +655,31 @@ func BuildToolboxdEnv(base []string, e Env) []string {
 // BuildPodmanEnv constructs the environment for the staged podman binary,
 // giving it the staged shared libraries and helper paths without leaking
 // loader variables into user containers.
+// BuildIsolatedPodmanEnv constructs a minimal snap podman environment for
+// isolated containers: only the variables the snap wrappers and Podman need
+// are kept from base, so daemon/session secrets (SSH agent, D-Bus, systemd
+// manager variables, arbitrary user env) never reach podman's process
+// environment. The wrapper then adds staged libraries, helper paths and the
+// snap-owned HOME/config paths.
+func BuildIsolatedPodmanEnv(base []string, e Env) []string {
+	keepExact := map[string]bool{
+		"PATH": true, "USER": true, "LOGNAME": true, "TMPDIR": true,
+		"XDG_RUNTIME_DIR": true, "DISTROBOX_SNAP_APP": true,
+		"CONTAINERS_CONF": true, "CONTAINERS_STORAGE_CONF": true,
+		"CONTAINERS_REGISTRIES_CONF": true,
+		"XDG_CONFIG_HOME":            true, "XDG_DATA_HOME": true,
+		"XDG_CACHE_HOME": true, "XDG_STATE_HOME": true,
+		"TERM": true, "LANG": true,
+	}
+	filtered := make(map[string]string)
+	for k, v := range envMap(base) {
+		if keepExact[k] || strings.HasPrefix(k, "LC_") {
+			filtered[k] = v
+		}
+	}
+	return BuildPodmanEnv(envSlice(filtered), e)
+}
+
 func BuildPodmanEnv(base []string, e Env) []string {
 	m := envMap(base)
 	delete(m, "LD_PRELOAD")
@@ -689,6 +883,13 @@ func Provision(e Env) (bool, error) {
 		if _, err := writeFileIfChanged(appStampPath, []byte(appStamp), 0o644); err != nil {
 			return changed, err
 		}
+		changed = true
+	}
+	profileChanged, err := profile.EnsureConfig(e.ProfileConfigPath())
+	if err != nil {
+		return changed, fmt.Errorf("ensure default profile config: %w", err)
+	}
+	if profileChanged {
 		changed = true
 	}
 	return changed, nil

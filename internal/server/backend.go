@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -15,7 +16,10 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/canonical/distrobox-snap/internal/isolated"
+	"github.com/canonical/distrobox-snap/internal/profile"
 	"github.com/canonical/distrobox-snap/internal/protocol"
+	"github.com/canonical/distrobox-snap/internal/snapenv"
 )
 
 // DefaultToolboxImage is the local OCI image used to auto-create the fixed
@@ -133,6 +137,26 @@ type DistroboxBackend struct {
 	SeedImporter SeedImageEnsurer
 	// CreateTimeout bounds each helper command. Default 5 minutes.
 	CreateTimeout time.Duration
+	// SnapEnv enables the isolated profile and snap path helpers. Nil keeps
+	// only the classic path available (isolated creation fails clearly).
+	SnapEnv *snapenv.Env
+	// ProfileConfigPath overrides the profile configuration path; by default
+	// SnapEnv.ProfileConfigPath() is used.
+	ProfileConfigPath string
+	// SetupTimeout bounds isolated container start/setup waiting. Defaults
+	// to CreateTimeout (or 5 minutes).
+	SetupTimeout time.Duration
+	// SetupPollInterval controls isolated setup log polling. Default 150ms.
+	SetupPollInterval time.Duration
+	// Now is injectable for setup-log tests; nil uses time.Now.
+	Now func() time.Time
+	// UID/GID override the container user identity in tests; zero values use
+	// the current process uid/gid.
+	UID int
+	GID int
+	// HostRoot overrides the feature-resolution host root in tests; empty
+	// means "/".
+	HostRoot string
 }
 
 // autoCreateMu serializes auto-create across DistroboxBackend values in this
@@ -153,6 +177,9 @@ func (b DistroboxBackend) Command(container string) (*exec.Cmd, error) {
 
 // CommandWithEnv implements EnvBackend. The helper checks and create run with
 // env (falling back to b.Env), and the returned session command carries it.
+// Classic containers keep the upstream "distrobox enter" path; containers
+// labeled isolated use direct snap podman start/wait/exec with a strict
+// environment allowlist.
 func (b DistroboxBackend) CommandWithEnv(container string, env []string) (*exec.Cmd, error) {
 	if err := protocol.ValidateContainerName(container); err != nil {
 		return nil, err
@@ -169,8 +196,12 @@ func (b DistroboxBackend) CommandWithEnv(container string, env []string) (*exec.
 	if err != nil {
 		return nil, err
 	}
-	if err := b.ensureContainer(container, env); err != nil {
+	kind, err := b.ensureContainer(container, env)
+	if err != nil {
 		return nil, err
+	}
+	if kind == profile.ProfileIsolated {
+		return b.isolatedCommand(container, env, workDir)
 	}
 	bin := b.Binary
 	if bin == "" {
@@ -180,6 +211,107 @@ func (b DistroboxBackend) CommandWithEnv(container string, env []string) (*exec.
 	if env != nil {
 		cmd.Env = env
 	}
+	cmd.Dir = workDir
+	return cmd, nil
+}
+
+func (b DistroboxBackend) effectiveUID() int {
+	if b.UID > 0 {
+		return b.UID
+	}
+	return os.Getuid()
+}
+
+func (b DistroboxBackend) effectiveGID() int {
+	if b.GID > 0 {
+		return b.GID
+	}
+	return os.Getgid()
+}
+
+func (b DistroboxBackend) realHome() string {
+	if b.SnapEnv != nil && b.SnapEnv.RealHome != "" {
+		return b.SnapEnv.RealHome
+	}
+	if b.WorkDir != "" {
+		return b.WorkDir
+	}
+	return ""
+}
+
+func (b DistroboxBackend) runner() CommandRunner {
+	if b.Runner != nil {
+		return b.Runner
+	}
+	return execCommandRunner{}
+}
+
+type isolatedRunnerAdapter struct {
+	r CommandRunner
+}
+
+func (a isolatedRunnerAdapter) Run(ctx context.Context, argv []string, env []string) (isolated.RunResult, error) {
+	res, err := a.r.Run(ctx, argv, env)
+	return isolated.RunResult{Stdout: res.Stdout, Stderr: res.Stderr, ExitCode: res.ExitCode}, err
+}
+
+func (b DistroboxBackend) profilePath() string {
+	if b.ProfileConfigPath != "" {
+		return b.ProfileConfigPath
+	}
+	if b.SnapEnv != nil {
+		return b.SnapEnv.ProfileConfigPath()
+	}
+	return ""
+}
+
+func (b DistroboxBackend) isolatedCommand(container string, env []string, workDir string) (*exec.Cmd, error) {
+	if b.SnapEnv == nil {
+		return nil, errors.New("isolated container requires snap environment paths")
+	}
+	snap := *b.SnapEnv
+	snapshotPath, err := snap.ContainerProfilePath(container)
+	if err != nil {
+		return nil, err
+	}
+	snapshot, err := profile.LoadSnapshot(snapshotPath, container, snap.RealHome)
+	if err != nil {
+		return nil, fmt.Errorf("load isolated profile snapshot for %q: %w", container, err)
+	}
+	podman := b.PodmanBinary
+	if podman == "" {
+		podman = "podman"
+	}
+	runner := isolatedRunnerAdapter{r: b.runner()}
+	podmanEnv := snapenv.BuildIsolatedPodmanEnv(env, snap)
+	timeout := b.SetupTimeout
+	if timeout <= 0 {
+		timeout = b.CreateTimeout
+	}
+	poll := b.SetupPollInterval
+	if poll <= 0 {
+		poll = 150 * time.Millisecond
+	}
+	if err := isolated.EnsureSession(context.Background(), runner, podman, container, podmanEnv, timeout, poll, b.Now); err != nil {
+		return nil, err
+	}
+	spec, err := isolated.PrepareExec(isolated.ExecOptions{
+		Env:         snap,
+		Container:   container,
+		Snapshot:    snapshot,
+		SessionEnv:  env,
+		WorkDirHost: workDir,
+		HostRoot:    b.HostRoot,
+		Podman:      podman,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(spec.Argv) == 0 {
+		return nil, errors.New("isolated exec produced empty argv")
+	}
+	cmd := exec.Command(spec.Argv[0], spec.Argv[1:]...)
+	cmd.Env = spec.ProcessEnv
 	cmd.Dir = workDir
 	return cmd, nil
 }
@@ -202,14 +334,67 @@ func (b DistroboxBackend) sessionWorkDir(env []string) (string, error) {
 	return filepath.Clean(dir), nil
 }
 
-func (b DistroboxBackend) ensureContainer(container string, env []string) error {
+type inspectContainerJSON struct {
+	Config struct {
+		Labels map[string]string `json:"Labels"`
+	} `json:"Config"`
+	Labels map[string]string `json:"Labels"`
+}
+
+func (b DistroboxBackend) inspectLabels(ctx context.Context, runner CommandRunner, podman, container string, env []string) (map[string]string, error) {
+	res, err := runner.Run(ctx, []string{
+		podman, "inspect", "--type", "container", "--format", "json", container,
+	}, env)
+	if err != nil {
+		return nil, fmt.Errorf("inspect container %q: %w", container, err)
+	}
+	if res.ExitCode != 0 {
+		return nil, fmt.Errorf("inspect container %q: podman exit %d: %s", container, res.ExitCode, commandOutput(res))
+	}
+	var items []inspectContainerJSON
+	if err := json.Unmarshal([]byte(res.Stdout), &items); err != nil {
+		return nil, fmt.Errorf("parse inspect output for container %q: %w", container, err)
+	}
+	if len(items) == 0 {
+		return nil, fmt.Errorf("inspect container %q returned no data", container)
+	}
+	if items[0].Config.Labels != nil {
+		return items[0].Config.Labels, nil
+	}
+	if items[0].Labels != nil {
+		return items[0].Labels, nil
+	}
+	return map[string]string{}, nil
+}
+
+func classifyProfileLabels(labels map[string]string) (string, error) {
+	kind := labels[snapenv.LabelProfile]
+	switch kind {
+	case "", profile.ProfileClassic:
+		return profile.ProfileClassic, nil
+	case profile.ProfileIsolated:
+		return profile.ProfileIsolated, nil
+	default:
+		return "", fmt.Errorf("unknown %s label %q", snapenv.LabelProfile, kind)
+	}
+}
+
+func (b DistroboxBackend) loadProfileConfig() (profile.Profile, error) {
+	path := b.profilePath()
+	if path == "" {
+		return profile.Default(), nil
+	}
+	return profile.Load(path, b.realHome())
+}
+
+func (b DistroboxBackend) ensureContainer(container string, env []string) (string, error) {
 	autoCreateMu.Lock()
 	defer autoCreateMu.Unlock()
 
 	if b.LockPath != "" {
 		lock, err := acquireFileLock(b.LockPath)
 		if err != nil {
-			return fmt.Errorf("lock toolbox container creation: %w", err)
+			return "", fmt.Errorf("lock toolbox container creation: %w", err)
 		}
 		defer lock.Close()
 	}
@@ -226,10 +411,7 @@ func (b DistroboxBackend) ensureContainer(container string, env []string) error 
 	if image == "" {
 		image = DefaultToolboxImage
 	}
-	runner := b.Runner
-	if runner == nil {
-		runner = execCommandRunner{}
-	}
+	runner := b.runner()
 	timeout := b.CreateTimeout
 	if timeout <= 0 {
 		timeout = defaultCreateTimeout
@@ -239,15 +421,19 @@ func (b DistroboxBackend) ensureContainer(container string, env []string) error 
 
 	res, err := runner.Run(ctx, []string{podman, "container", "exists", container}, env)
 	if err != nil {
-		return fmt.Errorf("check container %q: %w", container, err)
+		return "", fmt.Errorf("check container %q: %w", container, err)
 	}
 	switch res.ExitCode {
 	case 0:
-		return nil
+		labels, err := b.inspectLabels(ctx, runner, podman, container, env)
+		if err != nil {
+			return "", err
+		}
+		return classifyProfileLabels(labels)
 	case 1:
 		// Missing; fall through to the offline create path.
 	default:
-		return fmt.Errorf("check container %q: podman exit %d: %s", container, res.ExitCode, commandOutput(res))
+		return "", fmt.Errorf("check container %q: podman exit %d: %s", container, res.ExitCode, commandOutput(res))
 	}
 
 	// Ask the short-lived socket-activated seed-import user service to make
@@ -257,7 +443,7 @@ func (b DistroboxBackend) ensureContainer(container string, env []string) error 
 	// per-user flock; this whole path is under the auto-create lock above.
 	if b.SeedImporter != nil && image == DefaultToolboxImage {
 		if err := b.SeedImporter.Ensure(ctx, image, container); err != nil {
-			return fmt.Errorf("prepare offline toolbox image %q: %w", image, err)
+			return "", fmt.Errorf("prepare offline toolbox image %q: %w", image, err)
 		}
 	}
 
@@ -265,23 +451,60 @@ func (b DistroboxBackend) ensureContainer(container string, env []string) error 
 	// so a missing preseeded image fails offline without any network attempt.
 	res, err = runner.Run(ctx, []string{podman, "image", "exists", image}, env)
 	if err != nil {
-		return fmt.Errorf("check toolbox image %q: %w", image, err)
+		return "", fmt.Errorf("check toolbox image %q: %w", image, err)
 	}
 	if res.ExitCode != 0 {
-		return fmt.Errorf("offline toolbox image %q is not present in local storage (podman image exists exit %d); refusing to pull: %s", image, res.ExitCode, commandOutput(res))
+		return "", fmt.Errorf("offline toolbox image %q is not present in local storage (podman image exists exit %d); refusing to pull: %s", image, res.ExitCode, commandOutput(res))
 	}
 
-	res, err = runner.Run(ctx, []string{
-		distrobox, "create", "--name", container, "--image", image, "--yes",
-	}, env)
+	cfg, err := b.loadProfileConfig()
 	if err != nil {
-		return fmt.Errorf("create container %q from %q: %w", container, image, err)
+		return "", fmt.Errorf("load toolbox profile config: %w", err)
 	}
-	if res.ExitCode != 0 {
-		return fmt.Errorf("create container %q from %q: distrobox exit %d: %s", container, image, res.ExitCode, commandOutput(res))
+	switch cfg.DefaultProfile {
+	case profile.ProfileIsolated:
+		if b.SnapEnv == nil {
+			return "", errors.New("isolated profile requires snap environment paths")
+		}
+		canonical, err := cfg.Canonicalize(b.realHome())
+		if err != nil {
+			return "", fmt.Errorf("resolve isolated profile: %w", err)
+		}
+		creator := &isolated.Creator{
+			Env:      *b.SnapEnv,
+			Podman:   podman,
+			BaseEnv:  env,
+			Runner:   isolatedRunnerAdapter{r: runner},
+			UID:      b.effectiveUID(),
+			GID:      b.effectiveGID(),
+			HostRoot: b.HostRoot,
+			Timeout:  timeout,
+			Logger:   b.logger().Printf,
+		}
+		if err := creator.CreateWithProfile(ctx, isolated.CreateOptions{
+			Container:  container,
+			Image:      image,
+			SessionEnv: env,
+		}, canonical.Isolated); err != nil {
+			return "", err
+		}
+		b.logger().Printf("auto-created isolated container %q from %q", container, image)
+		return profile.ProfileIsolated, nil
+	case profile.ProfileClassic:
+		res, err := runner.Run(ctx, []string{
+			distrobox, "create", "--name", container, "--image", image, "--yes",
+		}, env)
+		if err != nil {
+			return "", fmt.Errorf("create container %q from %q: %w", container, image, err)
+		}
+		if res.ExitCode != 0 {
+			return "", fmt.Errorf("create container %q from %q: distrobox exit %d: %s", container, image, res.ExitCode, commandOutput(res))
+		}
+		b.logger().Printf("auto-created container %q from %q", container, image)
+		return profile.ProfileClassic, nil
+	default:
+		return "", fmt.Errorf("invalid default profile %q", cfg.DefaultProfile)
 	}
-	b.logger().Printf("auto-created container %q from %q", container, image)
-	return nil
 }
 
 func commandOutput(res RunResult) string {

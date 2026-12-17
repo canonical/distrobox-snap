@@ -39,10 +39,30 @@ auto-creating the default container.
   greeter/wizard users (systemd userdb only, `/run/gdm3/home/...`) and
   accounts without `/home/<name>`.
 - `cmd/distrobox-wrapper` — scrubs `LD_*`/`SNAP_*`, writes config and
-  helper script copies under `$SNAP_USER_COMMON` on revision change, and
-  execs the upstream Distrobox v2 binary with stable paths.
+  helper script copies under `$SNAP_USER_COMMON` on revision change,
+  intercepts `create` for the isolated profile (and injects classic
+  profile labels for `--profile classic`), and execs the upstream
+  Distrobox v2 binary with stable paths for classic containers and all
+  other commands.
+- `internal/profile` — versioned toolbox profile JSON schema
+  (`config/toolbox-profile.json`), defaults (`default_profile=isolated`),
+  validation and atomic per-container snapshots
+  (`containers/<name>/profile.json`).
+- `internal/isolated` — isolated feature resolver (sockets/devices,
+  validated shares), direct `podman create` argv builder, shared creator,
+  direct `podman exec` session preparation (strict env allowlist, private
+  xauth copy) and `podman start`/setup-log waiting.
+- `internal/wrapper` — CLI parser/interception for `distrobox create`
+  (`--profile isolated|classic`, unsupported-flag rejection with classic
+  guidance).
 - `cmd/podman-wrapper` — installed as `$SNAP/bin/podman`; gives the staged
-  `podman`/helpers their staged library and configuration paths.
+  `podman`/helpers their staged library and configuration paths. Isolated
+  container commands run through a minimal sanitized podman environment.
+- `internal/snapenv` additions — profile config path, collision-safe
+  container slugs, per-container home/runtime/profile paths and profile
+  labels (`manager=distrobox`, `distrobox.version=2`,
+  `distrobox.unshare_groups=0`, `distrobox.snap.profile`,
+  `distrobox.snap.profile.schema`).
 - `cmd/crun-wrapper` — installed as `$SNAP/bin/crun-wrapper` with per-app
   symlinks `crun-wrapper-<app>`; resolves
   `snap.<instance>.<app>//container` from its own invocation path and
@@ -76,8 +96,13 @@ auto-creating the default container.
 - `snap/patches/distrobox-v2-snap.patch` — minimal upstream patch for
   refresh-stable executable paths, offline icon generation, unreadable
   optional config files, scrubbing snap paths/env vars from container
-  environments, and guarding optional `host-spawn` calls in the generated
-  login profile.
+  environments, guarding optional `host-spawn` calls in the generated
+  login profile, skipping host-only integration in `distrobox-init` when
+  `/run/.distrobox.isolated` or `/run/host` is absent, strict isolated
+  env filtering / container-home workdir in upstream podman enter for
+  containers labeled `isolated`, and an isolated guard in
+  `distrobox-export` (no host desktop/autostart writes). Classic
+  containers keep the upstream create/enter behavior.
 - `snap/patches/resolve-subid-symlinks.patch` — shadow `commonio` patch
   (same as core-base-desktop) allowing `/etc/subuid` and `/etc/subgid`
   symlinks; applied to the archive shadow source by the
@@ -288,8 +313,15 @@ lock, before the image/create steps:
   failed so a later run retries recovery.
 
 After the service returns `imported` or `skipped`, the backend verifies
-`podman image exists localhost/ubuntu-toolbox:26.04` and runs
-`distrobox create --name ubuntu --image localhost/ubuntu-toolbox:26.04 --yes`.
+`podman image exists localhost/ubuntu-toolbox:26.04` and creates the
+container according to the configured `default_profile` (isolated by
+default): the isolated path uses the shared direct `podman create`
+creator and saves `containers/<name>/profile.json`; classic uses the
+upstream `distrobox create --name ubuntu --image
+localhost/ubuntu-toolbox:26.04 --yes` path (the wrapper adds classic
+profile labels). Existing containers route by their
+`distrobox.snap.profile` label; legacy unlabeled containers (such as an
+older `ubuntu`) are treated as classic and never auto-recreated.
 A missing offline seed/image still fails without any network pull
 attempt. Existing containers depend only on the user's imported storage,
 so seed refresh/removal never affects them; a refreshed seed is copied
@@ -340,6 +372,152 @@ for the host root, the absolute paths resolve inside the container despite
 the container's `XDG_RUNTIME_DIR` possibly remaining `snap.distrobox`.
 Live verification with `xeyes` and `wev` inside the container remains a V4
 check; `xeyes` works once these variables are present.
+
+## Toolbox profiles: isolated default and classic opt-in
+
+The snap now defaults to a hardened **isolated** toolbox profile. The
+versioned user configuration lives at
+`$SNAP_USER_COMMON/config/toolbox-profile.json` (atomic 0600 save;
+provisioning creates the default file without overwriting an existing
+one). Per-container effective settings and resolved runtime feature
+state are snapshotted at
+`$SNAP_USER_COMMON/containers/<name>/profile.json`. Private homes and
+runtime directories use `$SNAP_USER_COMMON/homes/<slug>` and
+`runtime/<slug>`, where `<slug>` is a lowercase, hash-suffixed
+collision-safe path component derived from the container name.
+
+```json
+{
+  "version": 1,
+  "default_profile": "isolated",
+  "classic": {"preset": "classic"},
+  "isolated": {
+    "network": "pasta",
+    "home": {
+      "mode": "isolated",
+      "shares": [
+        {"source": "/home/alice/work", "target": "/work", "read_only": true}
+      ]
+    },
+    "display": {"wayland": true, "x11": false},
+    "audio": {"pipewire": true, "pulse": true},
+    "devices": {
+      "gpu": true,
+      "controllers": false,
+      "hidraw": false,
+      "input": false,
+      "usb": false,
+      "alsa": false
+    },
+    "dbus": {"mode": "proxy", "allow": []},
+    "privileged": false,
+    "extra_volumes": []
+  }
+}
+```
+
+Defaults and validation:
+
+- `network`: `pasta` (default) or explicit `host` opt-in.
+- `home.mode`: `isolated` (default) mounts the private host directory
+  `$SNAP_USER_COMMON/homes/<slug>` at `/home/<user>`; `host` opts into
+  the full host home. `home.shares` and `extra_volumes` accept only
+  canonical directories under the real home (symlink escapes, hidden
+  sensitive paths such as `.ssh`, the top-level `snap` data directory and
+  root/home itself are rejected); targets must be absolute, clean, free
+  of `..` and not reserved system/container-home paths; all binds use
+  `rprivate`.
+- `display`: Wayland is on by default and binds only the resolved
+  Wayland socket from the session (`wayland-0` symlinks are resolved and
+  must stay under `/run/user/<uid>`). X11 is opt-in; only the matching
+  `/tmp/.X11-unix/X<N>` path socket is bound and a private copy of the
+  session xauth file is written into the container runtime directory as
+  `/run/user/<uid>/Xauthority` (host `.Xauthority` is never bind-mounted).
+  Isolated containers keep a private IPC namespace (no `--ipc=host`);
+  X11 MIT-SHM shared-memory transport is therefore unavailable across
+  the boundary and clients fall back to the X11 socket transport.
+- `audio`: PipeWire (`pipewire-0`) and PulseAudio (`pulse/native`) bind
+  only those exact sockets; `pipewire-0-manager`, gcr, dconf, at-spi,
+  SSH agent, systemd and snapd sockets and the raw host bus are never
+  bound.
+- `devices`: GPU is on by default and exposes only validated
+  `/dev/dri/renderD*` nodes (never `/dev/dri/card*` or all of `/dev`).
+  Controllers opt-in exposes only validated `/dev/input/js*` joystick
+  nodes (never `/dev/input/event*`, mice or the `/dev/input` directory);
+  hardware input via `devices.input=true` is rejected. Hidraw opt-in
+  exposes only validated `/dev/hidraw*` nodes; USB/ALSA opt-in expose
+  only `/dev/bus/usb` or `/dev/snd` when present. All device entries are
+  checked as non-symlink nodes.
+- `dbus`: schema supports `proxy` (default, with an allowlist of D-Bus
+  names for a future `xdg-dbus-proxy` runner) and `none`. ISO-1 does not
+  run a host bus proxy yet: isolated containers receive no host
+  `DBUS_SESSION_BUS_ADDRESS`, never bind the raw host bus, and the
+  generated login profile skips the classic host D-Bus default.
+- `privileged` is always false; `true` is rejected by validation.
+
+Isolated containers are created directly with snap `podman create`:
+private PID/IPC/network namespaces, `--userns keep-id:size=65536`,
+`--user root:root`, `--pids-limit 4096`, `--cap-add SYS_ADMIN` (the
+documented rootless-user-namespace exception needed by distrobox-init
+for private devpts and `mount --make-rshared /`; never `--privileged`),
+`--runtime crun` (the snap crun wrapper injects the nested AppArmor child
+profile), `/usr/bin/entrypoint` from `distrobox-init` read-only,
+`/dev/null:/run/.distrobox.rootless:ro`,
+`/dev/null:/run/.distrobox.isolated:ro`, the private home and runtime
+directory, validated shares, feature socket binds and validated device
+nodes. They have no `/run/host`, no host `/home/<user>` unless opt-in,
+no host `/run/user/<uid>` tree bind, no host `/tmp`, `/dev` or `/sys`
+tree bind, no `label=disable`/`apparmor=unconfined`/`unmask=all`, and no
+`distrobox-host-exec`/`distrobox-export` mounts. Labels keep
+`manager=distrobox`, `distrobox.version=2`,
+`distrobox.unshare_groups=0` for upstream `distrobox list/rm`, plus
+`distrobox.snap.profile=isolated` and
+`distrobox.snap.profile.schema=1`.
+
+`toolboxd` sessions for an isolated container start/restart it via
+direct `podman start`, wait for `container_setup_done` (or surface an
+`Error:` line) from the init logs, then run direct `podman exec` with a
+strict container environment allowlist: `TERM`/`COLORTERM`/`LANG`/`LC_*`,
+session desktop variables, and feature variables rewritten to the
+container paths (`XDG_RUNTIME_DIR=/run/user/<uid>`, Wayland socket path,
+private `XAUTHORITY`, `PULSE_SERVER`, `PIPEWIRE_RUNTIME_DIR`, `DISPLAY`
+only when the bound X11 display matches). `SSH_AUTH_SOCK`,
+`DBUS_SESSION_BUS_ADDRESS`, systemd manager variables, arbitrary host
+environment and host secrets are never passed; the podman process itself
+runs with a minimal sanitized environment. The direct exec preserves the
+exact container exit status (unlike upstream Distrobox v2's classic
+flattening to exit 1), and the existing PTY/toolbox-shell protocol is
+unchanged. Classic containers keep the existing
+`distrobox enter` path.
+
+CLI behavior:
+
+- `distrobox create` uses `default_profile` (isolated unless configured
+  otherwise). Isolated create supports `--name/-n`, `--image/-i`,
+  `--profile isolated|classic`, `--yes/-Y`, `--pull/-p` and `--no-entry`;
+  unsupported upstream flags are rejected with a pointer to
+  `--profile classic`.
+- `distrobox create --profile classic` (or
+  `default_profile: classic`) removes the profile flag, injects classic
+  profile labels through `--additional-flags`, and runs the upstream
+  `distrobox create` path unchanged. `distrobox enter` for classic and
+  all other subcommands are unchanged; upstream `enter` has a minimal
+  patch to filter the environment and use the container home as workdir
+  for containers labeled `isolated`.
+- `distrobox list/rm` work via the standard labels. Legacy unlabeled
+  containers are treated as classic and are never auto-recreated.
+- Isolated mode does not mount `distrobox-export`; the patched helper
+  refuses application exports (no host desktop/autostart writes) and
+  restricts binary exports to container/shared paths (never
+  `/run/host`, `~/.local/share/applications` or `~/.config/autostart`).
+
+Open live-verification items for this profile: rootless `--device` for
+`/dev/dri/renderD*` and joystick/hidraw nodes under the snap
+`rootless-container` policy; `--cap-add SYS_ADMIN` distrobox-init
+devpts/rshared mounts under strict snap confinement; nested private
+runtime-dir socket binds; X11 opt-in with private xauth and MIT-SHM
+fallback; and GUI/audio session verification of an auto-created
+isolated container.
 
 ## Build and tests
 
@@ -604,6 +782,18 @@ directory selection from the validated WorkDir or HOME env (including
 invalid workdir rejection). Userfilter tests cover real extrausers users
 and rejection of root, system users, GDM greeter/wizard names/homes,
 disabled shells and mismatched `SNAP_REAL_HOME`.
+
+Isolated-profile coverage additionally includes profile schema
+defaults/validation and atomic save, container path/slug/label helpers,
+feature resolver fake-host trees (Wayland symlink resolution and escape
+rejection, exact audio sockets, render-only GPU nodes, controllers js
+nodes, hidraw validation, X11 path socket and private xauth copy),
+golden create argv with prohibited-flag checks, shared creator
+home/runtime/snapshot behavior, direct exec strict environment allowlist
+and feature rewrites, setup-log waiting and error surfacing, exact exit
+status, backend routing by labels/legacy classic fallback and isolated
+auto-create under seed-import lock, CLI profile parsing/classic labels,
+and a snap patch reconstruction/apply/static guard test.
 
 ## Not covered (V3 remaining)
 

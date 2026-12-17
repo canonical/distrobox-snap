@@ -19,6 +19,321 @@ index 23e8f2a..043b73b 100644
  	if err != nil {
  		return fmt.Errorf("failed to get distrobox executable path: %w", err)
  	}
+diff --git a/internal/inside-distrobox/assets/distrobox-export b/internal/inside-distrobox/assets/distrobox-export
+index 2cd08d5..2a68082 100755
+--- a/internal/inside-distrobox/assets/distrobox-export
++++ b/internal/inside-distrobox/assets/distrobox-export
+@@ -51,6 +51,9 @@ rootful=""
+ sudo_prefix=""
+ verbose=0
+ version="1.8.2.5"
++isolated=0
++[ -e /run/.distrobox.isolated ] && isolated=1
++[ "${DISTROBOX_SNAP_PROFILE:-}" = "isolated" ] && isolated=1
+ 
+ sudo_askpass_path="${dest_path}/distrobox_sudo_askpass"
+ sudo_askpass_script="#!/bin/sh
+@@ -210,6 +213,31 @@ if [ "${verbose}" -ne 0 ]; then
+ 	set -o xtrace
+ fi
+ 
++# Isolated containers must keep exports scoped inside the container or
++# explicitly shared folders; never write host desktop/autostart locations and
++# never touch /run/host.
++if [ "${isolated}" -ne 0 ]; then
++	case "${dest_path}" in
++		/*) ;;
++		*)
++			printf >&2 "Error: export path must be absolute in the isolated profile.\n"
++			exit 1
++			;;
++	esac
++	case "/${dest_path#/}/" in
++		*/../*)
++			printf >&2 "Error: export path must not contain '..' in the isolated profile.\n"
++			exit 1
++			;;
++	esac
++	case "${dest_path}" in
++		/run/host|/run/host/*|*/.config/autostart|*/.config/autostart/*|*/.local/share/applications|*/.local/share/applications/*)
++			printf >&2 "Error: export path %s is not allowed in the isolated profile.\n" "${dest_path}"
++			exit 1
++			;;
++	esac
++fi
++
+ # Ensure we can write stuff there
+ if [ ! -e "${dest_path}" ]; then
+ 	mkdir -p "${dest_path}"
+@@ -440,6 +468,11 @@ export_binary()
+ #	or error code.
+ export_application()
+ {
++	if [ "${isolated}" -ne 0 ]; then
++		printf >&2 "Error: application export is disabled in the isolated profile (it would write host desktop entries); use --bin with an in-container or shared export path.\n"
++		return 1
++	fi
++
+ 	canon_dirs=""
+ 
+ 	# In case we're explicitly going for a full desktopfile path
+@@ -634,6 +667,9 @@ export_application()
+ #	or error code.
+ list_exported_applications()
+ {
++	if [ "${isolated}" -ne 0 ]; then
++		return 0
++	fi
+ 	# In this phase we search for applications exported.
+ 	# First find command will grep through all files in the canonical directories
+ 	# and only list files that contain the $DISTROBOX_PATH.
+diff --git a/internal/inside-distrobox/assets/distrobox-init b/internal/inside-distrobox/assets/distrobox-init
+index a0b0890..39fd9bf 100755
+--- a/internal/inside-distrobox/assets/distrobox-init
++++ b/internal/inside-distrobox/assets/distrobox-init
+@@ -75,6 +75,8 @@ rootful=0
+ upgrade=0
+ verbose=0
+ version="1.8.2.5"
++isolated=0
++[ -e /run/.distrobox.isolated ] && isolated=1
+ 
+ # show_help will print usage to stdout.
+ # Arguments:
+@@ -238,7 +240,8 @@ fi
+ # without --root (distrobox-create mounts this marker for rootless containers).
+ # Trust it over the shadow heuristic, which gives false positives on Docker
+ # Desktop (macOS) where the container always has root access to the VM's fs.
+-if [ ! -e /run/.distrobox.rootless ] &&
++if [ "${isolated}" -eq 0 ] &&
++	[ ! -e /run/.distrobox.rootless ] &&
+ 	stat /run/host/etc/shadow > /dev/null &&
+ 	{
+ 		[ "$(stat -c "%u" /run/host/etc/shadow)" = "0" ] || [ "$(stat -f "%u" /run/host/etc/shadow 2> /dev/null)" = "0" ]
+@@ -248,11 +251,11 @@ if [ ! -e /run/.distrobox.rootless ] &&
+ fi
+ 
+ # Get host $LANG
+-if [ -f "/run/host/etc/locale.conf" ]; then
++if [ "${isolated}" -eq 0 ] && [ -f "/run/host/etc/locale.conf" ]; then
+ 	HOST_LOCALE=$(grep -e '^LANG=' /run/host/etc/locale.conf | sed 's/LANG=//' | sed 's/"//g' | sed "s/'//g")
+ 	HOST_LOCALE_ENCODING=$(echo "${HOST_LOCALE}" | sed -n 's/^[^.]*\.\(.*\)$/\1/p')
+ 	HOST_LOCALE_LANG=$(echo "${HOST_LOCALE}" | sed -n 's/^\([^.]*\)\..*$/\1/p')
+-elif [ -f "/run/host/etc/default/locale" ]; then
++elif [ "${isolated}" -eq 0 ] && [ -f "/run/host/etc/default/locale" ]; then
+ 	HOST_LOCALE=$(grep -e '^LANG=' /run/host/etc/default/locale | sed 's/LANG=//' | sed 's/"//g')
+ 	HOST_LOCALE_ENCODING=$(echo "${HOST_LOCALE}" | sed -n 's/^[^.]*\.\(.*\)$/\1/p')
+ 	HOST_LOCALE_LANG=$(echo "${HOST_LOCALE}" | sed -n 's/^\([^.]*\)\..*$/\1/p')
+@@ -1935,6 +1938,10 @@ fi
+ # Set SHELL to the install path inside the container
+ SHELL="$(command -v "${shell_pkg}")"
+ 
++# Host integration (host-spawn helper download and host-exec symlinks) is only
++# available in classic containers with /run/host. Isolated containers have no
++# host-exec mount and no /run/host.
++if [ "${isolated}" -eq 0 ] && [ -d /run/host ]; then
+ # Attempt to download host-spawn during init, we don't care if it fails, so let's
+ # continue in that case
+ /usr/bin/distrobox-host-exec -Y test 2> /dev/null > /dev/null || :
+@@ -1954,6 +1961,7 @@ fi
+ if ! command -v flatpak; then
+ 	ln -sf /usr/bin/distrobox-host-exec /usr/bin/flatpak
+ fi
++fi
+ 
+ ###############################################################################
+ 
+@@ -1994,7 +2002,14 @@ fi
+ # Podman supports a mount option to do this at creation time, but we're doing it
+ # here to support also other container rmanagers which does not support that flag
+ mount -t devpts devpts -o noexec,nosuid,newinstance,ptmxmode=0666,mode=0620,gid=tty /dev/pts/
+-mount --bind /dev/pts/ptmx /dev/ptmx
++# Classic containers bind /dev/null over /dev/ptmx, so the bind is needed.
++# Isolated containers keep the container default symlink /dev/ptmx -> pts/ptmx,
++# which already follows the new devpts instance.
++if [ -L /dev/ptmx ] && [ "$(readlink /dev/ptmx)" = "pts/ptmx" ]; then
++	:
++else
++	mount --bind /dev/pts/ptmx /dev/ptmx
++fi
+ 
+ # Change mount propagation to shared to make the environment more similar to a
+ # modern Linux system, e.g. with Systemd as PID 1.
+@@ -2004,6 +2019,7 @@ mount --make-rshared /
+ ###############################################################################
+ printf "distrobox: Setting up read-only mounts...\n"
+ 
++if [ "${isolated}" -eq 0 ] && [ -d /run/host ]; then
+ for host_mount_ro in ${HOST_MOUNTS_RO}; do
+ 	# Mounting read-only in a user namespace will trigger a check to see if certain
+ 	# "locked" flags (line noexec,nodev,nosuid) are changed. This ensures we explicitly reuse those flags.
+@@ -2018,6 +2034,7 @@ for host_mount_ro in ${HOST_MOUNTS_RO}; do
+ 		fi
+ 	fi
+ done
++fi
+ ###############################################################################
+ 
+ ###############################################################################
+@@ -2026,6 +2043,7 @@ printf "distrobox: Setting up read-write mounts...\n"
+ # On some ostree systems, home is in /var/home, but most of the software expects
+ # it to be in /home. In the hosts systems this is fixed by using a symlink.
+ # Do something similar here with a bind mount.
++if [ "${isolated}" -eq 0 ] && [ -d /run/host ]; then
+ if [ -e "/var/home/${container_user_name}" ]; then
+ 	if ! mount_bind "/run/host/var/home/${container_user_name}" "/home/${container_user_name}"; then
+ 		printf "Warning: Cannot bind mount %s to /run/host%s\n" "/var/home" "/home"
+@@ -2044,6 +2062,7 @@ for host_mount in ${HOST_MOUNTS}; do
+ 		printf "Warning: Cannot bind mount %s to /run/host%s\n" "${host_mount}" "${host_mount}"
+ 	fi
+ done
++fi
+ ###############################################################################
+ 
+ ###############################################################################
+@@ -2053,6 +2072,7 @@ printf "distrobox: Setting up host's sockets integration...\n"
+ #
+ # for example using `podman --remote` to control the host's podman from inside
+ # the container or accessing docker and libvirt sockets.
++if [ "${isolated}" -eq 0 ] && [ -d /run/host ]; then
+ host_sockets="$(find /run/host/run \
+ 	-xdev \
+ 	-path /run/host/run/media -prune -o \
+@@ -2083,6 +2103,7 @@ for host_socket in ${host_sockets}; do
+ 		fi
+ 	fi
+ done
++fi
+ ###############################################################################
+ 
+ # mirror_host_ro read-only bind-mounts a host file onto its guest path, reusing
+@@ -2126,7 +2147,7 @@ mirror_host_ro()
+ }
+ 
+ # If --nvidia, we try to integrate host's nvidia drivers in to the guest
+-if [ "${nvidia}" -eq 1 ]; then
++if [ "${isolated}" -eq 0 ] && [ "${nvidia}" -eq 1 ]; then
+ 	printf "distrobox: Setting up host's nvidia integration...\n"
+ 	# This phase mounts every nvidia library and driver, and with xtrace on
+ 	# that is thousands of lines. systemd-journald's default rate limit
+@@ -2313,6 +2334,7 @@ printf "distrobox: Integrating host's themes, icons, fonts...\n"
+ # Themes and icons integration works using a bind mount inside the container
+ # of the host's themes and icons directory. This ensures that the host's home will
+ # not be littered with files and directories and broken symlinks.
++if [ "${isolated}" -eq 0 ] && [ -d /run/host ]; then
+ if ! mount_bind "/run/host/usr/share/themes" "/usr/local/share/themes"; then
+ 	printf "Warning: Cannot bind mount /run/host/usr/share/themes to /usr/local/share/themes\n"
+ 	printf "Warning: Themes integration with the host is disabled.\n"
+@@ -2325,6 +2347,7 @@ if ! mount_bind "/run/host/usr/share/fonts" "/usr/local/share/fonts"; then
+ 	printf "Warning: Cannot bind mount /run/host/usr/share/fonts to /usr/local/share/fonts\n"
+ 	printf "Warning: Fonts integration with the host is disabled.\n"
+ fi
++fi
+ ###############################################################################
+ 
+ printf "distrobox: Setting up distrobox profile...\n"
+@@ -2354,27 +2377,40 @@ test -z "\$EUID" && readonly EUID="\$(id -u  2> /dev/null)"
+ export SHELL="\$(getent passwd "\${USER}" | cut -f 7 -d :)"
+ 
+ test -z "\${XDG_RUNTIME_DIR:-}" && export XDG_RUNTIME_DIR="/run/user/\$(id -ru)"
+-test -z "\${DBUS_SESSION_BUS_ADDRESS:-}" && export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/\$(id -ru)/bus"
++if [ ! -e /run/.distrobox.isolated ]; then
++    test -z "\${DBUS_SESSION_BUS_ADDRESS:-}" && export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/\$(id -ru)/bus"
++fi
+ 
+ # Ensure we have these two variables from the host, so that graphical apps
+-# also work in case we use a login session
++# also work in case we use a login session. Isolated containers do not get
++# host-spawn or a host D-Bus default.
++if [ ! -e /run/.distrobox.isolated ]; then
+ if [ -z "\$XAUTHORITY" ]; then
+-    export XAUTHORITY="\$(host-spawn sh -c "printf "%s" \\\$XAUTHORITY")"
++    if command -v host-spawn >/dev/null 2>&1; then
++        export XAUTHORITY="\$(host-spawn sh -c "printf "%s" \\\$XAUTHORITY")"
++    fi
+     # if the variable is still empty, unset it, because empty it could be harmful
+     [ -z "\$XAUTHORITY" ] && unset XAUTHORITY
+ fi
+ if [ -z "\$XAUTHLOCALHOSTNAME" ]; then
+-    export XAUTHLOCALHOSTNAME="\$(host-spawn sh -c "printf "%s" \\\$XAUTHLOCALHOSTNAME")"
++    if command -v host-spawn >/dev/null 2>&1; then
++        export XAUTHLOCALHOSTNAME="\$(host-spawn sh -c "printf "%s" \\\$XAUTHLOCALHOSTNAME")"
++    fi
+     [ -z "\$XAUTHLOCALHOSTNAME" ] && unset XAUTHLOCALHOSTNAME
+ fi
+ if [ -z "\$WAYLAND_DISPLAY" ]; then
+-    export WAYLAND_DISPLAY="\$(host-spawn sh -c "printf "%s" \\\$WAYLAND_DISPLAY")"
++    if command -v host-spawn >/dev/null 2>&1; then
++        export WAYLAND_DISPLAY="\$(host-spawn sh -c "printf "%s" \\\$WAYLAND_DISPLAY")"
++    fi
+     [ -z "\$WAYLAND_DISPLAY" ] && unset WAYLAND_DISPLAY
+ fi
+ if [ -z "\$DISPLAY" ]; then
+-    export DISPLAY="\$(host-spawn sh -c "printf "%s" \\\$DISPLAY")"
++    if command -v host-spawn >/dev/null 2>&1; then
++        export DISPLAY="\$(host-spawn sh -c "printf "%s" \\\$DISPLAY")"
++    fi
+     [ -z "\$DISPLAY" ] && unset DISPLAY
+ fi
++fi
+ 
+ # This will ensure a default prompt for a container, this will be remineshent of
+ # toolbx prompt: https://github.com/containers/toolbox/blob/main/profile.d/toolbox.sh#L47
+@@ -2405,27 +2441,39 @@ if status --is-interactive
+ 	set -gx SHELL (getent passwd "\$USER" | cut -f 7 -d :)
+ 
+ 	test -z "\$XDG_RUNTIME_DIR && set -gx XDG_RUNTIME_DIR /run/user/(id -ru)
+-	test -z "\$DBUS_SESSION_BUS_ADDRESS && set -gx DBUS_SESSION_BUS_ADDRESS unix:path=/run/user/(id -ru)/bus
++	if not test -e /run/.distrobox.isolated
++		test -z "\$DBUS_SESSION_BUS_ADDRESS && set -gx DBUS_SESSION_BUS_ADDRESS unix:path=/run/user/(id -ru)/bus
++	end
+ 
+ 	# Ensure we have these two variables from the host, so that graphical apps
+ 	# also work in case we use a login session
++	if not test -e /run/.distrobox.isolated
+ 	if test -z \$XAUTHORITY
+-		set -gx XAUTHORITY (host-spawn sh -c "printf "%s" \\\$XAUTHORITY")
++		if type -q host-spawn
++			set -gx XAUTHORITY (host-spawn sh -c "printf "%s" \\\$XAUTHORITY")
++		end
+ 		# if the variable is still empty, unset it, because empty it could be harmful
+ 		test -z \$XAUTHORITY ; and set -e XAUTHORITY
+ 	end
+ 	if test -z \$XAUTHLOCALHOSTNAME
+-		set -gx XAUTHLOCALHOSTNAME (host-spawn sh -c "printf "%s" \\\$XAUTHLOCALHOSTNAME")
++		if type -q host-spawn
++			set -gx XAUTHLOCALHOSTNAME (host-spawn sh -c "printf "%s" \\\$XAUTHLOCALHOSTNAME")
++		end
+ 		test -z \$XAUTHLOCALHOSTNAME ; and set -e XAUTHLOCALHOSTNAME
+ 	end
+ 	if test -z \$WAYLAND_DISPLAY
+-		set -gx WAYLAND_DISPLAY (host-spawn sh -c "printf "%s" \\\$WAYLAND_DISPLAY")
++		if type -q host-spawn
++			set -gx WAYLAND_DISPLAY (host-spawn sh -c "printf "%s" \\\$WAYLAND_DISPLAY")
++		end
+ 		test -z \$WAYLAND_DISPLAY ; and set -e WAYLAND_DISPLAY
+ 	end
+ 	if test -z \$DISPLAY
+-		set -gx DISPLAY (host-spawn sh -c "printf "%s" \\\$DISPLAY")
++		if type -q host-spawn
++			set -gx DISPLAY (host-spawn sh -c "printf "%s" \\\$DISPLAY")
++		end
+ 		test -z \$DISPLAY ; and set -e DISPLAY
+ 	end
++	end
+ 
+ 	# This will ensure we have a first-shell password setup for an user if needed.
+ 	# We're going to use this later in case of rootful containers
+@@ -2806,6 +2854,9 @@ HOST_WATCH="
+ 	/etc/localtime
+ 	/etc/resolv.conf
+ "
++if [ "${isolated}" -ne 0 ]; then
++	HOST_WATCH=""
++fi
+ id="${CONTAINER_ID:-}"
+ if [ -e /run/.containerenv ]; then
+ 	# shellcheck disable=SC1091,SC2034
 diff --git a/pkg/commands/generate_entry.go b/pkg/commands/generate_entry.go
 index f62bf7c..99934ee 100644
 --- a/pkg/commands/generate_entry.go
@@ -104,10 +419,30 @@ index 104a06d..27a7c46 100644
  // be stored.
  func resolveScriptsDir() string {
 diff --git a/pkg/containermanager/containermanager.go b/pkg/containermanager/containermanager.go
-index f26be79..c698d4f 100644
+index f26be79..db83028 100644
 --- a/pkg/containermanager/containermanager.go
 +++ b/pkg/containermanager/containermanager.go
-@@ -279,8 +279,17 @@ func BuildContainerPath(cleanPath bool, hostPath string, containerPath string) s
+@@ -23,6 +23,7 @@ import (
+ 	"context"
+ 	"fmt"
+ 	"os"
++	"path/filepath"
+ 	"regexp"
+ 	"runtime"
+ 	"slices"
+@@ -75,6 +76,11 @@ const (
+ 	// VersionLabelKey is the container label used to record the distrobox
+ 	// schema version a container was created with.
+ 	VersionLabelKey = "distrobox.version"
++
++	// Snap profile labels. Containers created by the snap wrapper record
++	// whether they use the hardened isolated profile or the classic one.
++	ProfileLabelKey = "distrobox.snap.profile"
++	ProfileIsolated = "isolated"
+ )
+ 
+ type Container struct {
+@@ -279,8 +285,17 @@ func BuildContainerPath(cleanPath bool, hostPath string, containerPath string) s
  		return strings.Join(standardPaths, ":")
  	}
  
@@ -127,7 +462,7 @@ index f26be79..c698d4f 100644
  	var additionalPaths []string
  	for _, sp := range standardPaths {
  		if !slices.Contains(hostSegments, sp) {
-@@ -350,7 +359,15 @@ func FilterEnvVars() []string {
+@@ -350,7 +365,15 @@ func FilterEnvVars() []string {
  	// Excluded prefixes
  	excludedPrefixes := []string{
  		"CONTAINER_ID",
@@ -143,7 +478,7 @@ index f26be79..c698d4f 100644
  		"HOST",
  		"HOSTNAME",
  		"HOME",
-@@ -358,6 +375,10 @@ func FilterEnvVars() []string {
+@@ -358,6 +381,10 @@ func FilterEnvVars() []string {
  		"PROFILEREAD",
  		"PWD", // host PWD is replaced by --env=PWD=<workdir>
  		"SHELL",
@@ -154,6 +489,59 @@ index f26be79..c698d4f 100644
  		"XDG_SEAT",
  		"XDG_VTNR",
  		"_", // Variables starting with underscore
+@@ -408,6 +435,52 @@ func FilterEnvVars() []string {
+ // /dev/null as a terminal, making a headless `distrobox enter ...
+ // > /dev/null 2>&1` allocate a --tty and fail on engines that refuse
+ // to attach a non-terminal stdin to a tty (e.g. docker exec).
++// FilterIsolatedEnvVars returns the strict allowlist of host session
++// variables forwarded by upstream distrobox enter for containers labeled
++// isolated. Feature socket variables are rewritten to the container paths
++// created by the isolated profile; host secrets, SSH agent, D-Bus and
++// systemd manager variables are never forwarded.
++func FilterIsolatedEnvVars() []string {
++	uid := strconv.Itoa(os.Getuid())
++	result := []string{}
++	allowedExact := map[string]bool{
++		"TERM": true, "COLORTERM": true, "LANG": true,
++		"DISPLAY": true, "WAYLAND_DISPLAY": true, "XAUTHORITY": true,
++		"XDG_SESSION_TYPE": true, "XDG_CURRENT_DESKTOP": true,
++		"XDG_SESSION_DESKTOP": true, "PULSE_SERVER": true,
++		"PIPEWIRE_RUNTIME_DIR": true,
++	}
++	for _, env := range os.Environ() {
++		parts := strings.SplitN(env, "=", 2)
++		if len(parts) != 2 {
++			continue
++		}
++		key, val := parts[0], parts[1]
++		if !allowedExact[key] && !strings.HasPrefix(key, "LC_") {
++			continue
++		}
++		if val == "" || strings.ContainsAny(val, "\x00\r\n\"`$") {
++			continue
++		}
++		switch key {
++		case "WAYLAND_DISPLAY":
++			base := filepath.Base(val)
++			if base == "" || base == "." || base == "/" || strings.Contains(base, "..") {
++				continue
++			}
++			val = "/run/user/" + uid + "/" + base
++		case "XAUTHORITY":
++			val = "/run/user/" + uid + "/Xauthority"
++		case "PULSE_SERVER":
++			val = "unix:/run/user/" + uid + "/pulse/native"
++		case "PIPEWIRE_RUNTIME_DIR":
++			val = "/run/user/" + uid
++		}
++		result = append(result, key+"="+val)
++	}
++	return result
++}
++
+ func IsTTY() bool {
+ 	return term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stdout.Fd()))
+ }
 diff --git a/pkg/containermanager/providers/docker.go b/pkg/containermanager/providers/docker.go
 index f86fd23..488a165 100644
 --- a/pkg/containermanager/providers/docker.go
@@ -176,7 +564,7 @@ index f86fd23..488a165 100644
  		return nil, nil, fmt.Errorf("error getting the executable path: %w", err)
  	}
 diff --git a/pkg/containermanager/providers/podman.go b/pkg/containermanager/providers/podman.go
-index fc90148..17054c6 100644
+index fc90148..75ec3f8 100644
 --- a/pkg/containermanager/providers/podman.go
 +++ b/pkg/containermanager/providers/podman.go
 @@ -35,6 +35,7 @@ import (
@@ -187,7 +575,26 @@ index fc90148..17054c6 100644
  	"github.com/89luca89/distrobox/pkg/containermanager"
  	"github.com/89luca89/distrobox/pkg/ui"
  )
-@@ -937,7 +938,7 @@ func (p *Podman) generateEnterCommand(
+@@ -913,6 +914,9 @@ func (p *Podman) generateEnterCommand(
+ 			ContainerHome: userenv.LoadUserEnvironment(ctx).Home,
+ 		}
+ 	}
++	isolated := containerConfig.Labels != nil &&
++		containerConfig.Labels[containermanager.ProfileLabelKey] == containermanager.ProfileIsolated
++
+ 	// User selection
+ 	if containerConfig.UnshareGroups {
+ 		cmd = append(cmd, "--user=root")
+@@ -933,11 +937,16 @@ func (p *Podman) generateEnterCommand(
+ 	if err != nil {
+ 		return nil, nil, fmt.Errorf("error getting the workdir: %w", err)
+ 	}
++	// Isolated containers have a private home (or explicit shares); never
++	// map a host cwd through /run/host, which does not exist there.
++	if isolated && containerConfig.ContainerHome != "" {
++		workdir = containerConfig.ContainerHome
++	}
+ 
  	cmd = append(cmd, fmt.Sprintf("--workdir=%s", workdir))
  	cmd = append(cmd, fmt.Sprintf("--env=PWD=%s", workdir))
  
@@ -196,73 +603,37 @@ index fc90148..17054c6 100644
  	if err != nil {
  		return nil, nil, fmt.Errorf("error getting the executable path: %w", err)
  	}
-diff --git a/internal/inside-distrobox/assets/distrobox-init b/internal/inside-distrobox/assets/distrobox-init
-index a0b0890..e49fe50 100755
---- a/internal/inside-distrobox/assets/distrobox-init
-+++ b/internal/inside-distrobox/assets/distrobox-init
-@@ -2359,20 +2359,28 @@ test -z "\${DBUS_SESSION_BUS_ADDRESS:-}" && export DBUS_SESSION_BUS_ADDRESS="uni
- # Ensure we have these two variables from the host, so that graphical apps
- # also work in case we use a login session
- if [ -z "\$XAUTHORITY" ]; then
--    export XAUTHORITY="\$(host-spawn sh -c "printf "%s" \\\$XAUTHORITY")"
-+    if command -v host-spawn >/dev/null 2>&1; then
-+        export XAUTHORITY="\$(host-spawn sh -c "printf "%s" \\\$XAUTHORITY")"
-+    fi
-     # if the variable is still empty, unset it, because empty it could be harmful
-     [ -z "\$XAUTHORITY" ] && unset XAUTHORITY
- fi
- if [ -z "\$XAUTHLOCALHOSTNAME" ]; then
--    export XAUTHLOCALHOSTNAME="\$(host-spawn sh -c "printf "%s" \\\$XAUTHLOCALHOSTNAME")"
-+    if command -v host-spawn >/dev/null 2>&1; then
-+        export XAUTHLOCALHOSTNAME="\$(host-spawn sh -c "printf "%s" \\\$XAUTHLOCALHOSTNAME")"
-+    fi
-     [ -z "\$XAUTHLOCALHOSTNAME" ] && unset XAUTHLOCALHOSTNAME
- fi
- if [ -z "\$WAYLAND_DISPLAY" ]; then
--    export WAYLAND_DISPLAY="\$(host-spawn sh -c "printf "%s" \\\$WAYLAND_DISPLAY")"
-+    if command -v host-spawn >/dev/null 2>&1; then
-+        export WAYLAND_DISPLAY="\$(host-spawn sh -c "printf "%s" \\\$WAYLAND_DISPLAY")"
-+    fi
-     [ -z "\$WAYLAND_DISPLAY" ] && unset WAYLAND_DISPLAY
- fi
- if [ -z "\$DISPLAY" ]; then
--    export DISPLAY="\$(host-spawn sh -c "printf "%s" \\\$DISPLAY")"
-+    if command -v host-spawn >/dev/null 2>&1; then
-+        export DISPLAY="\$(host-spawn sh -c "printf "%s" \\\$DISPLAY")"
-+    fi
-     [ -z "\$DISPLAY" ] && unset DISPLAY
- fi
+@@ -946,19 +955,32 @@ func (p *Podman) generateEnterCommand(
+ 	cmd = append(cmd, fmt.Sprintf("--env=CONTAINER_ID=%s", containerName))
+ 	cmd = append(cmd, fmt.Sprintf("--env=DISTROBOX_PATH=%s", executablePath))
  
-@@ -2410,20 +2418,28 @@ if status --is-interactive
- 	# Ensure we have these two variables from the host, so that graphical apps
- 	# also work in case we use a login session
- 	if test -z \$XAUTHORITY
--		set -gx XAUTHORITY (host-spawn sh -c "printf "%s" \\\$XAUTHORITY")
-+		if type -q host-spawn
-+			set -gx XAUTHORITY (host-spawn sh -c "printf "%s" \\\$XAUTHORITY")
-+		end
- 		# if the variable is still empty, unset it, because empty it could be harmful
- 		test -z \$XAUTHORITY ; and set -e XAUTHORITY
- 	end
- 	if test -z \$XAUTHLOCALHOSTNAME
--		set -gx XAUTHLOCALHOSTNAME (host-spawn sh -c "printf "%s" \\\$XAUTHLOCALHOSTNAME")
-+		if type -q host-spawn
-+			set -gx XAUTHLOCALHOSTNAME (host-spawn sh -c "printf "%s" \\\$XAUTHLOCALHOSTNAME")
-+		end
- 		test -z \$XAUTHLOCALHOSTNAME ; and set -e XAUTHLOCALHOSTNAME
- 	end
- 	if test -z \$WAYLAND_DISPLAY
--		set -gx WAYLAND_DISPLAY (host-spawn sh -c "printf "%s" \\\$WAYLAND_DISPLAY")
-+		if type -q host-spawn
-+			set -gx WAYLAND_DISPLAY (host-spawn sh -c "printf "%s" \\\$WAYLAND_DISPLAY")
-+		end
- 		test -z \$WAYLAND_DISPLAY ; and set -e WAYLAND_DISPLAY
- 	end
- 	if test -z \$DISPLAY
--		set -gx DISPLAY (host-spawn sh -c "printf "%s" \\\$DISPLAY")
-+		if type -q host-spawn
-+			set -gx DISPLAY (host-spawn sh -c "printf "%s" \\\$DISPLAY")
-+		end
- 		test -z \$DISPLAY ; and set -e DISPLAY
- 	end
+-	for _, env := range containermanager.FilterEnvVars() {
++	envVars := containermanager.FilterEnvVars()
++	if isolated {
++		envVars = containermanager.FilterIsolatedEnvVars()
++	}
++	for _, env := range envVars {
+ 		cmd = append(cmd, fmt.Sprintf("--env=%s", env))
+ 	}
+ 	// PATH handling
+ 	containerPaths := containermanager.BuildContainerPath(cleanPath, os.Getenv("PATH"), containerConfig.ContainerPath)
++	if isolated {
++		containerPaths = containermanager.BuildContainerPath(true, "", containerConfig.ContainerPath)
++	}
+ 	cmd = append(cmd, fmt.Sprintf("--env=PATH=%s", containerPaths))
  
+ 	// XDG_DATA_DIRS
+ 	xdgDataDirs := containermanager.BuildXDGPaths("XDG_DATA_DIRS", []string{"/usr/local/share", "/usr/share"})
++	if isolated {
++		xdgDataDirs = "/usr/local/share:/usr/share"
++	}
+ 	cmd = append(cmd, fmt.Sprintf("--env=XDG_DATA_DIRS=%s", xdgDataDirs))
+ 
+ 	// XDG_CONFIG_DIRS
+ 	xdgConfigDirs := containermanager.BuildXDGPaths("XDG_CONFIG_DIRS", []string{"/etc/xdg"})
++	if isolated {
++		xdgConfigDirs = "/etc/xdg"
++	}
+ 	cmd = append(cmd, fmt.Sprintf("--env=XDG_CONFIG_DIRS=%s", xdgConfigDirs))
+ 
+ 	// XDG home directories

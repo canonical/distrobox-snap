@@ -1,14 +1,18 @@
 // distrobox-wrapper prepares the snap user configuration, scrubs the
-// environment and execs the upstream distrobox binary.
+// environment, intercepts isolated-profile create, and execs the upstream
+// distrobox binary for classic containers and all other commands.
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
 	"syscall"
 
+	"github.com/canonical/distrobox-snap/internal/profile"
 	"github.com/canonical/distrobox-snap/internal/snapenv"
+	"github.com/canonical/distrobox-snap/internal/wrapper"
 )
 
 func main() {
@@ -16,6 +20,16 @@ func main() {
 		fmt.Fprintln(os.Stderr, "distrobox-wrapper:", err)
 		os.Exit(1)
 	}
+}
+
+func execUpstream(env snapenv.Env, args []string) error {
+	target := env.DistroboxBinaryPath()
+	if _, err := os.Stat(target); err != nil {
+		return fmt.Errorf("distrobox binary %s: %w", target, err)
+	}
+	childEnv := snapenv.BuildDistroboxEnv(os.Environ(), env)
+	argv := append([]string{filepath.Base(target)}, args...)
+	return syscall.Exec(target, argv, childEnv)
 }
 
 func run() error {
@@ -36,11 +50,21 @@ func run() error {
 	if _, err := snapenv.Provision(env); err != nil {
 		return fmt.Errorf("provision user configuration: %w", err)
 	}
-	target := env.DistroboxBinaryPath()
-	if _, err := os.Stat(target); err != nil {
-		return fmt.Errorf("distrobox binary %s: %w", target, err)
+
+	args := os.Args[1:]
+	if len(args) > 0 && args[0] == "create" {
+		cfg, err := profile.Load(env.ProfileConfigPath(), env.RealHome)
+		if err != nil {
+			return err
+		}
+		plan, err := wrapper.PlanCreate(args[1:], cfg)
+		if err != nil {
+			return err
+		}
+		if plan.Profile == profile.ProfileIsolated {
+			return wrapper.RunIsolatedCreate(context.Background(), env, os.Environ(), *plan.Isolated, nil)
+		}
+		return execUpstream(env, append([]string{"create"}, plan.Classic...))
 	}
-	childEnv := snapenv.BuildDistroboxEnv(os.Environ(), env)
-	argv := append([]string{filepath.Base(target)}, os.Args[1:]...)
-	return syscall.Exec(target, argv, childEnv)
+	return execUpstream(env, args)
 }

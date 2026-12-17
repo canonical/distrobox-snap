@@ -1,0 +1,840 @@
+package isolated
+
+import (
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/canonical/distrobox-snap/internal/profile"
+	"github.com/canonical/distrobox-snap/internal/snapenv"
+)
+
+func shortTempDir(t *testing.T) string {
+	t.Helper()
+	bases := []string{}
+	if b := os.Getenv("TOOLBOX_TEST_TMPDIR"); b != "" {
+		bases = append(bases, b)
+	}
+	if b := os.Getenv("TMPDIR"); b != "" {
+		for _, existing := range bases {
+			if existing == b {
+				goto have
+			}
+		}
+		bases = append(bases, b)
+	}
+	if len(bases) == 0 {
+		bases = append(bases, "/tmp")
+	}
+have:
+	for _, base := range bases {
+		dir, err := os.MkdirTemp(base, "iso-")
+		if err != nil {
+			continue
+		}
+		if len(filepath.Join(dir, "run/user/1000/snap.session/wayland-0")) <= 100 {
+			t.Cleanup(func() { _ = os.RemoveAll(dir) })
+			return dir
+		}
+		_ = os.RemoveAll(dir)
+	}
+	t.Fatal("no short temp dir for unix sockets")
+	return ""
+}
+
+func makeSocket(t *testing.T, path string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fd, err := syscall.Socket(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Close(fd)
+	if err := syscall.Bind(fd, &syscall.SockaddrUnix{Name: path}); err != nil {
+		t.Fatalf("bind unix socket %s: %v", path, err)
+	}
+}
+
+func makeFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func hostPath(root, logical string) string {
+	return filepath.Join(root, strings.TrimPrefix(logical, "/"))
+}
+
+func TestResolveFeaturesDefaultIsolated(t *testing.T) {
+	root := shortTempDir(t)
+	makeSocket(t, hostPath(root, "/run/user/1000/pipewire-0"))
+	makeSocket(t, hostPath(root, "/run/user/1000/pipewire-0-manager"))
+	makeSocket(t, hostPath(root, "/run/user/1000/pulse/native"))
+	makeSocket(t, hostPath(root, "/run/user/1000/snap.session/wayland-0"))
+	if err := os.Symlink("snap.session/wayland-0", hostPath(root, "/run/user/1000/wayland-0")); err != nil {
+		t.Fatal(err)
+	}
+	makeFile(t, hostPath(root, "/dev/dri/renderD128"), "")
+	makeFile(t, hostPath(root, "/dev/dri/card0"), "")
+	makeFile(t, hostPath(root, "/dev/input/js0"), "")
+	makeFile(t, hostPath(root, "/dev/input/event0"), "")
+	makeFile(t, hostPath(root, "/dev/hidraw0"), "")
+	makeSocket(t, hostPath(root, "/tmp/.X11-unix/X0"))
+
+	h := Host{
+		Root: root, UID: 1000, Home: "/home/alice",
+		SessionEnv: map[string]string{
+			"WAYLAND_DISPLAY": "wayland-0",
+			"XDG_RUNTIME_DIR": "/run/user/1000/snap.distrobox",
+			"DISPLAY":         ":0",
+		},
+	}
+	f, err := ResolveFeatures(profile.DefaultIsolated(), h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantMounts := []Mount{
+		{Source: "/run/user/1000/pipewire-0", Target: "/run/user/1000/pipewire-0"},
+		{Source: "/run/user/1000/pulse/native", Target: "/run/user/1000/pulse/native"},
+		{Source: "/run/user/1000/snap.session/wayland-0", Target: "/run/user/1000/wayland-0"},
+	}
+	if !reflect.DeepEqual(f.Mounts, wantMounts) {
+		t.Fatalf("mounts = %+v, want %+v", f.Mounts, wantMounts)
+	}
+	if !reflect.DeepEqual(f.Devices, []string{"/dev/dri/renderD128"}) {
+		t.Fatalf("devices = %v, want only renderD128", f.Devices)
+	}
+	if !reflect.DeepEqual(f.Placeholders, []string{"pipewire-0", "pulse/native", "wayland-0"}) {
+		t.Fatalf("placeholders = %v", f.Placeholders)
+	}
+	if !f.PipeWire || !f.Pulse || f.WaylandDisplay != "wayland-0" || f.X11Display != "" {
+		t.Fatalf("runtime flags = %+v", f)
+	}
+	for _, m := range f.Mounts {
+		if strings.Contains(m.Source, "manager") || m.Source == "/run/user/1000" {
+			t.Fatalf("unsafe socket mount: %+v", m)
+		}
+	}
+	for _, d := range f.Devices {
+		if strings.Contains(d, "card") || d == "/dev" || strings.Contains(d, "input") {
+			t.Fatalf("unsafe device: %q", d)
+		}
+	}
+}
+
+func TestResolveFeaturesDevicesOptInAndSensitiveRejection(t *testing.T) {
+	root := shortTempDir(t)
+	makeFile(t, hostPath(root, "/dev/dri/renderD128"), "")
+	makeFile(t, hostPath(root, "/dev/dri/card0"), "")
+	if err := os.Symlink("/etc/passwd", hostPath(root, "/dev/dri/renderD999")); err != nil {
+		t.Fatal(err)
+	}
+	makeFile(t, hostPath(root, "/dev/input/js0"), "")
+	makeFile(t, hostPath(root, "/dev/input/js1"), "")
+	if err := os.MkdirAll(hostPath(root, "/dev/input/js2"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("js0", hostPath(root, "/dev/input/js3")); err != nil {
+		t.Fatal(err)
+	}
+	makeFile(t, hostPath(root, "/dev/input/event0"), "")
+	makeFile(t, hostPath(root, "/dev/input/mouse0"), "")
+	makeFile(t, hostPath(root, "/dev/hidraw0"), "")
+	makeFile(t, hostPath(root, "/dev/hidraw1"), "")
+	if err := os.Symlink("hidraw0", hostPath(root, "/dev/hidraw2")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(hostPath(root, "/dev/hidraw3"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(hostPath(root, "/dev/bus/usb/001"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(hostPath(root, "/dev/snd"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p := profile.DefaultIsolated()
+	p.Devices.GPU = true
+	p.Devices.Controllers = true
+	p.Devices.Hidraw = true
+	p.Devices.USB = true
+	p.Devices.ALSA = true
+	h := Host{Root: root, UID: 1000, Home: "/home/alice"}
+	f, err := ResolveFeatures(p, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"/dev/bus/usb",
+		"/dev/dri/renderD128",
+		"/dev/hidraw0",
+		"/dev/hidraw1",
+		"/dev/input/js0",
+		"/dev/input/js1",
+		"/dev/snd",
+	}
+	if !reflect.DeepEqual(f.Devices, want) {
+		t.Fatalf("devices = %v, want %v", f.Devices, want)
+	}
+	for _, d := range f.Devices {
+		if d == "/dev/input" || strings.Contains(d, "event") || strings.Contains(d, "mouse") || strings.Contains(d, "card") {
+			t.Fatalf("unsafe device exposed: %q", d)
+		}
+	}
+	p.Devices.Input = true
+	if _, err := ResolveFeatures(p, h); err == nil {
+		t.Fatal("ResolveFeatures accepted raw input devices")
+	}
+}
+
+func TestResolveFeaturesWaylandRejectsEscape(t *testing.T) {
+	root := shortTempDir(t)
+	makeSocket(t, hostPath(root, "/tmp/evil.sock"))
+	makeSocket(t, hostPath(root, "/run/user/1000/wayland-outside"))
+	// A socket outside the runtime dir referenced by WAYLAND_DISPLAY is rejected.
+	if err := os.MkdirAll(hostPath(root, "/run/user/1000"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("../../../tmp/evil.sock", hostPath(root, "/run/user/1000/wayland-0")); err != nil {
+		t.Fatal(err)
+	}
+	h := Host{
+		Root: root, UID: 1000, Home: "/home/alice",
+		SessionEnv: map[string]string{"WAYLAND_DISPLAY": "wayland-0"},
+	}
+	if _, err := ResolveFeatures(profile.DefaultIsolated(), h); err == nil {
+		t.Fatal("ResolveFeatures accepted wayland socket escaping runtime dir")
+	}
+	h.SessionEnv = map[string]string{"WAYLAND_DISPLAY": "/tmp/evil.sock"}
+	if _, err := ResolveFeatures(profile.DefaultIsolated(), h); err == nil {
+		t.Fatal("ResolveFeatures accepted absolute wayland socket outside runtime dir")
+	}
+}
+
+func TestResolveFeaturesX11AndPrivateXAuthCopy(t *testing.T) {
+	root := shortTempDir(t)
+	makeSocket(t, hostPath(root, "/tmp/.X11-unix/X0"))
+	makeSocket(t, hostPath(root, "/tmp/.X11-unix/X1"))
+	xauth := hostPath(root, "/run/user/1000/snap.session/.mutter-Xauth")
+	makeFile(t, xauth, "cookie-data")
+	rt := shortTempDir(t)
+	h := Host{
+		Root: root, UID: 1000, Home: "/home/alice",
+		SessionEnv: map[string]string{
+			"DISPLAY": ":0", "XAUTHORITY": "/run/user/1000/snap.session/.mutter-Xauth",
+		},
+	}
+	p := profile.DefaultIsolated()
+	p.Display.Wayland = false
+	p.Audio.PipeWire = false
+	p.Audio.Pulse = false
+	p.Devices.GPU = false
+	p.Display.X11 = true
+	f, err := ResolveFeatures(p, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantMounts := []Mount{{Source: "/tmp/.X11-unix/X0", Target: "/tmp/.X11-unix/X0"}}
+	if !reflect.DeepEqual(f.Mounts, wantMounts) {
+		t.Fatalf("x11 mounts = %+v, want %+v", f.Mounts, wantMounts)
+	}
+	if f.X11Display != ":0" {
+		t.Fatalf("X11 display = %q", f.X11Display)
+	}
+	ok, err := CopyXAuth(h, rt)
+	if err != nil || !ok {
+		t.Fatalf("CopyXAuth = %v, %v", ok, err)
+	}
+	copied, err := os.ReadFile(filepath.Join(rt, "Xauthority"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(copied) != "cookie-data" {
+		t.Fatalf("xauth copy = %q", copied)
+	}
+	if info, err := os.Stat(filepath.Join(rt, "Xauthority")); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("xauth copy mode = %v, %v", info, err)
+	}
+	if _, err := os.Stat(xauth); err != nil {
+		t.Fatalf("host xauth source removed/changed: %v", err)
+	}
+	// Remote/TCP DISPLAY must not bind anything.
+	h.SessionEnv["DISPLAY"] = "localhost:10.0"
+	f2, err := ResolveFeatures(p, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f2.Mounts) != 0 || f2.X11Display != "" {
+		t.Fatalf("remote DISPLAY resolved unexpectedly: %+v", f2)
+	}
+}
+
+func testCreateEnv(t *testing.T, root string) snapenv.Env {
+	t.Helper()
+	home := filepath.Join(root, "home", "alice")
+	common := filepath.Join(home, "snap", "distrobox", "common")
+	snapRoot := filepath.Join(root, "snaproot")
+	for _, d := range []string{
+		home, common, filepath.Join(snapRoot, "bin"),
+		filepath.Join(snapRoot, "etc", "containers"),
+		filepath.Join(snapRoot, "usr", "share", "containers"),
+	} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return snapenv.Env{
+		SnapName:   "distrobox",
+		Instance:   "distrobox",
+		Revision:   "x1",
+		SnapRoot:   snapRoot,
+		UserCommon: common,
+		UserData:   filepath.Join(home, "snap", "distrobox", "x1"),
+		RealHome:   home,
+		RuntimeDir: "/run/user/1000/snap.distrobox",
+		App:        "toolboxd",
+	}
+}
+
+func TestBuildCreateArgsGolden(t *testing.T) {
+	env := snapenv.Env{
+		SnapName:   "distrobox",
+		Instance:   "distrobox",
+		Revision:   "x1",
+		SnapRoot:   "/snap/distrobox/x1",
+		UserCommon: "/home/alice/snap/distrobox/common",
+		RealHome:   "/home/alice",
+		App:        "toolboxd",
+	}
+	p := profile.DefaultIsolated()
+	p.Home.Shares = []profile.VolumeMount{{Source: "/home/alice/work", Target: "/work", ReadOnly: true}}
+	p.ExtraVolumes = []profile.VolumeMount{{Source: "/home/alice/data", Target: "/data"}}
+	spec := CreateSpec{
+		Env:       env,
+		Container: "ubuntu",
+		Image:     "localhost/ubuntu-toolbox:26.04",
+		User: User{
+			Name: "alice", UID: 1000, GID: 1000, Home: "/home/alice", ShellName: "bash",
+		},
+		Profile:        p,
+		HostHome:       "/home/alice",
+		IsolatedHome:   "/home/alice/snap/distrobox/common/homes/ubuntu-deadbeef",
+		RuntimeHostDir: "/home/alice/snap/distrobox/common/runtime/ubuntu-deadbeef",
+		DistroboxInit:  "/home/alice/snap/distrobox/common/distrobox-scripts/distrobox-init",
+		Features: Features{
+			Mounts: []Mount{
+				{Source: "/run/user/1000/pipewire-0", Target: "/run/user/1000/pipewire-0"},
+				{Source: "/run/user/1000/pulse/native", Target: "/run/user/1000/pulse/native"},
+				{Source: "/run/user/1000/snap.session/wayland-0", Target: "/run/user/1000/wayland-0"},
+			},
+			Devices: []string{"/dev/dri/renderD128"},
+		},
+	}
+	got, err := BuildCreateArgs(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"create",
+		"--hostname", "ubuntu",
+		"--name", "ubuntu",
+		"--label", "distrobox.snap.profile=isolated",
+		"--label", "distrobox.snap.profile.schema=1",
+		"--label", "distrobox.unshare_groups=0",
+		"--label", "distrobox.version=2",
+		"--label", "manager=distrobox",
+		"--pids-limit", "4096",
+		"--user", "root:root",
+		"--cap-add", "SYS_ADMIN",
+		"--network", "pasta",
+		"--ipc", "private",
+		"--pid", "private",
+		"--userns", "keep-id:size=65536",
+		"--runtime", "crun",
+		"--annotation", "run.oci.keep_original_groups=1",
+		"--env", "HOME=/home/alice",
+		"--env", "SHELL=bash",
+		"--env", "USER=alice",
+		"--env", "container=podman",
+		"--env", "CONTAINER_ID=ubuntu",
+		"--env", "TERMINFO_DIRS=/usr/share/terminfo",
+		"--volume", "/dev/null:/run/.distrobox.rootless:ro",
+		"--volume", "/dev/null:/run/.distrobox.isolated:ro",
+		"--volume", "/home/alice/snap/distrobox/common/distrobox-scripts/distrobox-init:/usr/bin/entrypoint:ro",
+		"--volume", "/home/alice/snap/distrobox/common/homes/ubuntu-deadbeef:/home/alice:rprivate",
+		"--volume", "/home/alice/snap/distrobox/common/runtime/ubuntu-deadbeef:/run/user/1000:rprivate",
+		"--volume", "/run/user/1000/pipewire-0:/run/user/1000/pipewire-0:rprivate",
+		"--volume", "/run/user/1000/pulse/native:/run/user/1000/pulse/native:rprivate",
+		"--volume", "/run/user/1000/snap.session/wayland-0:/run/user/1000/wayland-0:rprivate",
+		"--volume", "/home/alice/work:/work:ro,rprivate",
+		"--volume", "/home/alice/data:/data:rprivate",
+		"--device", "/dev/dri/renderD128",
+		"--entrypoint", "/usr/bin/entrypoint",
+		"localhost/ubuntu-toolbox:26.04",
+		"--name", "alice",
+		"--user", "1000",
+		"--group", "1000",
+		"--home", "/home/alice",
+		"--init", "0",
+		"--nvidia", "0",
+		"--pre-init-hooks", "",
+		"--additional-packages", "",
+		"--", "",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("BuildCreateArgs mismatch:\n got: %#v\nwant: %#v", got, want)
+	}
+	joined := strings.Join(got, " ")
+	for _, forbidden := range []string{
+		"--privileged", "--pid=host", "--pid host", "--ipc=host", "--ipc host",
+		"--network host", "--net=host", "label=disable", "apparmor=unconfined",
+		"unmask=all", "/run/host", "distrobox-host-exec", "distrobox-export",
+		"/:rslave", "/tmp:/tmp", "/dev:/dev", "/sys:/sys", "/run/user/1000:/run/user/1000",
+	} {
+		if strings.Contains(joined, forbidden) {
+			t.Errorf("create args contain forbidden %q: %v", forbidden, got)
+		}
+	}
+	for _, required := range []string{
+		"keep-id:size=65536", "--user root:root", "--cap-add SYS_ADMIN",
+		"--pids-limit 4096", "/usr/bin/entrypoint", "/run/.distrobox.rootless:ro",
+		"HOME=/home/alice", "SHELL=bash", "container=podman", "CONTAINER_ID=ubuntu",
+		"TERMINFO_DIRS=/usr/share/terminfo", "manager=distrobox", "distrobox.version=2",
+		"distrobox.unshare_groups=0", "distrobox.snap.profile=isolated",
+	} {
+		if !strings.Contains(joined, required) {
+			t.Errorf("create args missing %q", required)
+		}
+	}
+}
+
+func TestBuildCreateArgsOptInModes(t *testing.T) {
+	env := snapenv.Env{SnapRoot: "/snap/distrobox/x1", UserCommon: "/home/alice/snap/distrobox/common", RealHome: "/home/alice", App: "distrobox"}
+	p := profile.DefaultIsolated()
+	p.Network = profile.NetworkHost
+	p.Home.Mode = profile.HomeModeHost
+	p.Devices.GPU = false
+	spec := CreateSpec{
+		Env: env, Container: "box", Image: "img:1",
+		User:           User{Name: "alice", UID: 1000, GID: 1000, Home: "/home/alice", ShellName: "bash"},
+		Profile:        p,
+		HostHome:       "/home/alice",
+		IsolatedHome:   "/home/alice/snap/distrobox/common/homes/unused",
+		RuntimeHostDir: "/home/alice/snap/distrobox/common/runtime/box",
+	}
+	got, err := BuildCreateArgs(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(got, " ")
+	if !strings.Contains(joined, "--network host") {
+		t.Fatalf("host network opt-in missing: %v", got)
+	}
+	if !strings.Contains(joined, "--volume /home/alice:/home/alice:rprivate") {
+		t.Fatalf("host home opt-in missing: %v", got)
+	}
+	if strings.Contains(joined, "/homes/") {
+		t.Fatalf("host home mode referenced isolated home: %v", got)
+	}
+}
+
+type recordingRunner struct {
+	calls []struct {
+		argv []string
+		env  []string
+	}
+	result RunResult
+	err    error
+}
+
+func (r *recordingRunner) Run(ctx context.Context, argv []string, env []string) (RunResult, error) {
+	r.calls = append(r.calls, struct {
+		argv []string
+		env  []string
+	}{append([]string(nil), argv...), append([]string(nil), env...)})
+	return r.result, r.err
+}
+
+func TestCreatorCreateWithProfileWritesHomeRuntimeAndSnapshot(t *testing.T) {
+	root := shortTempDir(t)
+	env := testCreateEnv(t, root)
+	// Fake host root for /dev/dri only.
+	fakeRoot := filepath.Join(root, "host")
+	makeFile(t, hostPath(fakeRoot, "/dev/dri/renderD128"), "")
+	makeFile(t, hostPath(fakeRoot, "/dev/dri/card0"), "")
+	p := profile.DefaultIsolated()
+	p.Audio.PipeWire = false
+	p.Audio.Pulse = false
+	p.Display.Wayland = false
+	p.Devices.GPU = true
+	runner := &recordingRunner{}
+	c := &Creator{
+		Env:      env,
+		Podman:   "/snap/distrobox/x1/bin/podman",
+		BaseEnv:  []string{"PATH=/usr/bin:/bin", "SSH_AUTH_SOCK=/secret", "DISTROBOX_SNAP_APP=toolboxd", "HOME=/tmp/wrong"},
+		Runner:   runner,
+		UID:      1000,
+		GID:      1000,
+		HostRoot: fakeRoot,
+	}
+	if err := c.CreateWithProfile(context.Background(), CreateOptions{Container: "ubuntu", Image: "localhost/ubuntu-toolbox:26.04"}, p); err != nil {
+		t.Fatal(err)
+	}
+	if len(runner.calls) != 1 {
+		t.Fatalf("runner calls = %d, want 1", len(runner.calls))
+	}
+	call := runner.calls[0]
+	if call.argv[0] != "/snap/distrobox/x1/bin/podman" || len(call.argv) < 2 || call.argv[1] != "create" {
+		t.Fatalf("create argv = %v", call.argv)
+	}
+	joined := strings.Join(call.argv, " ")
+	if !strings.Contains(joined, "--label distrobox.snap.profile=isolated") || !strings.Contains(joined, "--device /dev/dri/renderD128") {
+		t.Fatalf("create argv missing isolated labels/device: %v", call.argv)
+	}
+	if strings.Contains(joined, "--privileged") || strings.Contains(joined, "/run/host") {
+		t.Fatalf("unsafe isolated create argv: %v", call.argv)
+	}
+	envMap := map[string]string{}
+	for _, e := range call.env {
+		if k, v, ok := strings.Cut(e, "="); ok {
+			envMap[k] = v
+		}
+	}
+	if _, ok := envMap["SSH_AUTH_SOCK"]; ok {
+		t.Fatalf("SSH_AUTH_SOCK leaked into create env: %v", call.env)
+	}
+	if envMap["HOME"] != env.UserCommon {
+		t.Fatalf("podman wrapper HOME = %q, want %q", envMap["HOME"], env.UserCommon)
+	}
+	home, err := env.ContainerHomePath("ubuntu")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(home); err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
+		t.Fatalf("isolated home = %v, %v", info, err)
+	}
+	rt, _ := env.ContainerRuntimePath("ubuntu")
+	if info, err := os.Stat(rt); err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
+		t.Fatalf("isolated runtime = %v, %v", info, err)
+	}
+	snapPath, _ := env.ContainerProfilePath("ubuntu")
+	snap, err := profile.LoadSnapshot(snapPath, "ubuntu", env.RealHome)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.Profile != profile.ProfileIsolated || snap.Runtime.User != "alice" || snap.Runtime.UID != 1000 || snap.Runtime.UserHome != "/home/alice" {
+		t.Fatalf("snapshot = %+v", snap)
+	}
+}
+
+func TestCreatorCreateFailureDoesNotWriteSnapshot(t *testing.T) {
+	root := shortTempDir(t)
+	env := testCreateEnv(t, root)
+	p := profile.DefaultIsolated()
+	p.Audio.PipeWire = false
+	p.Audio.Pulse = false
+	p.Display.Wayland = false
+	p.Devices.GPU = false
+	runner := &recordingRunner{result: RunResult{ExitCode: 1, Stderr: "boom"}}
+	c := &Creator{
+		Env: env, Podman: "/snap/distrobox/x1/bin/podman", BaseEnv: []string{"DISTROBOX_SNAP_APP=toolboxd"},
+		Runner: runner, UID: 1000, GID: 1000, HostRoot: filepath.Join(root, "host"),
+	}
+	err := c.CreateWithProfile(context.Background(), CreateOptions{Container: "ubuntu", Image: "img:1"}, p)
+	if err == nil || !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("Create error = %v, want podman failure", err)
+	}
+	snapPath, _ := env.ContainerProfilePath("ubuntu")
+	if _, err := os.Stat(snapPath); !os.IsNotExist(err) {
+		t.Fatalf("snapshot exists after failed create: %v", err)
+	}
+}
+
+func testExecSnapshot(t *testing.T, env snapenv.Env, root string) profile.Snapshot {
+	t.Helper()
+	p := profile.DefaultIsolated()
+	p.Devices.GPU = false
+	p.Display.X11 = true
+	rt := profile.Runtime{
+		UID: 1000, User: "alice", UserHome: "/home/alice", HostHome: env.RealHome,
+		WaylandDisplay: "wayland-0", X11Display: ":0", PipeWire: true, Pulse: true,
+	}
+	return profile.NewIsolatedSnapshot("ubuntu", "img:1", p, rt)
+}
+
+func TestPrepareExecStrictEnvAndRewrites(t *testing.T) {
+	root := shortTempDir(t)
+	env := testCreateEnv(t, root)
+	snap := testExecSnapshot(t, env, root)
+	fakeRoot := filepath.Join(root, "host")
+	makeFile(t, hostPath(fakeRoot, "/run/user/1000/snap.session/.mutter-Xauth"), "xauth-secret")
+	rtHost := filepath.Join(env.UserCommon, "runtime", "test")
+	session := []string{
+		"TERM=xterm-256color",
+		"COLORTERM=truecolor",
+		"LANG=en_US.UTF-8",
+		"LC_ALL=C.UTF-8",
+		"LC_BAD=bad value",
+		"DISPLAY=:0",
+		"WAYLAND_DISPLAY=/run/user/1000/snap.session/wayland-0",
+		"XAUTHORITY=/run/user/1000/snap.session/.mutter-Xauth",
+		"PULSE_SERVER=unix:/run/user/1000/pulse/native",
+		"PIPEWIRE_RUNTIME_DIR=/run/user/1000",
+		"XDG_SESSION_TYPE=wayland",
+		"XDG_CURRENT_DESKTOP=ubuntu:GNOME",
+		"XDG_SESSION_DESKTOP=ubuntu",
+		"XDG_RUNTIME_DIR=/run/user/1000/snap.distrobox",
+		"SSH_AUTH_SOCK=/run/user/1000/openssh_agent",
+		"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus",
+		"SYSTEMD_EXEC_PID=1",
+		"XDG_ACTIVATION_TOKEN=secret-token",
+		"ARBITRARY_SECRET=leak",
+		"PATH=/evil/snap/bin:/usr/bin",
+		"DISTROBOX_SNAP_APP=toolboxd",
+		"LD_PRELOAD=/evil.so",
+	}
+	spec, err := PrepareExec(ExecOptions{
+		Env: env, Container: "ubuntu", Snapshot: snap, SessionEnv: session,
+		WorkDirHost: env.RealHome, HostRoot: fakeRoot, Podman: "/snap/distrobox/x1/bin/podman",
+		RuntimeHostDir: rtHost,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if spec.Argv[0] != "/snap/distrobox/x1/bin/podman" || spec.Argv[1] != "exec" {
+		t.Fatalf("argv = %v", spec.Argv)
+	}
+	joined := strings.Join(spec.Argv, " ")
+	for _, want := range []string{
+		"--interactive", "--tty", "--user alice", "--workdir /home/alice",
+		"--env=HOME=/home/alice", "--env=USER=alice", "--env=LOGNAME=alice",
+		"--env=TERM=xterm-256color", "--env=COLORTERM=truecolor",
+		"--env=LANG=en_US.UTF-8", "--env=LC_ALL=C.UTF-8",
+		"--env=WAYLAND_DISPLAY=/run/user/1000/wayland-0",
+		"--env=DISPLAY=:0", "--env=XAUTHORITY=/run/user/1000/Xauthority",
+		"--env=PULSE_SERVER=unix:/run/user/1000/pulse/native",
+		"--env=PIPEWIRE_RUNTIME_DIR=/run/user/1000",
+		"--env=XDG_RUNTIME_DIR=/run/user/1000",
+		"--env=XDG_SESSION_TYPE=wayland", "--env=XDG_CURRENT_DESKTOP=ubuntu:GNOME",
+		"--env=XDG_SESSION_DESKTOP=ubuntu",
+		"--env=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+		"--env=PWD=/home/alice",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("exec argv missing %q:\n%s", want, joined)
+		}
+	}
+	for _, bad := range []string{
+		"SSH_AUTH_SOCK", "DBUS_SESSION_BUS_ADDRESS", "SYSTEMD_EXEC_PID",
+		"XDG_ACTIVATION_TOKEN", "ARBITRARY_SECRET", "LC_BAD", "snap.distrobox",
+		"/evil/snap/bin", "/run/user/1000/snap.session", "LD_PRELOAD",
+	} {
+		if strings.Contains(joined, bad) {
+			t.Errorf("exec argv leaked %q:\n%s", bad, joined)
+		}
+	}
+	for _, e := range spec.ContainerEnv {
+		if strings.HasPrefix(e, "SSH_AUTH_SOCK=") || strings.HasPrefix(e, "DBUS_SESSION_BUS_ADDRESS=") ||
+			strings.HasPrefix(e, "ARBITRARY_SECRET=") || strings.HasPrefix(e, "XDG_ACTIVATION_TOKEN=") {
+			t.Errorf("container env leaked %q", e)
+		}
+	}
+	if spec.WorkDir != "/home/alice" {
+		t.Errorf("container workdir = %q", spec.WorkDir)
+	}
+	copied, err := os.ReadFile(filepath.Join(rtHost, "Xauthority"))
+	if err != nil || string(copied) != "xauth-secret" {
+		t.Fatalf("private xauth copy = %q, %v", copied, err)
+	}
+	procEnv := map[string]string{}
+	for _, e := range spec.ProcessEnv {
+		if k, v, ok := strings.Cut(e, "="); ok {
+			procEnv[k] = v
+		}
+	}
+	for _, bad := range []string{
+		"SSH_AUTH_SOCK", "DBUS_SESSION_BUS_ADDRESS", "SYSTEMD_EXEC_PID",
+		"XDG_ACTIVATION_TOKEN", "ARBITRARY_SECRET", "LD_PRELOAD",
+	} {
+		if _, ok := procEnv[bad]; ok {
+			t.Errorf("podman process env leaked %s", bad)
+		}
+	}
+	if procEnv["HOME"] != env.UserCommon || procEnv["DISTROBOX_SNAP_APP"] != "toolboxd" {
+		t.Errorf("podman process env wrong: %+v", procEnv)
+	}
+	if procEnv["LD_LIBRARY_PATH"] != snapenv.SnapshotLibraryPath(env.SnapRoot) {
+		t.Errorf("podman process LD_LIBRARY_PATH = %q", procEnv["LD_LIBRARY_PATH"])
+	}
+}
+
+func TestContainerWorkDirSharesAndHome(t *testing.T) {
+	root := shortTempDir(t)
+	env := testCreateEnv(t, root)
+	shareSrc := filepath.Join(env.RealHome, "work")
+	if err := os.MkdirAll(filepath.Join(shareSrc, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p := profile.DefaultIsolated()
+	p.Home.Shares = []profile.VolumeMount{{Source: shareSrc, Target: "/work", ReadOnly: true}}
+	rt := profile.Runtime{UID: 1000, User: "alice", UserHome: "/home/alice"}
+	snap := profile.NewIsolatedSnapshot("ubuntu", "img:1", p, rt)
+	got, err := ContainerWorkDir(filepath.Join(shareSrc, "sub"), snap, env, "ubuntu")
+	if err != nil || got != "/work/sub" {
+		t.Fatalf("shared workdir = %q, %v", got, err)
+	}
+	got, err = ContainerWorkDir(env.RealHome, snap, env, "ubuntu")
+	if err != nil || got != "/home/alice" {
+		t.Fatalf("home workdir = %q, %v", got, err)
+	}
+	got, err = ContainerWorkDir(filepath.Join(env.RealHome, "unmapped"), snap, env, "ubuntu")
+	if err != nil || got != "/home/alice" {
+		t.Fatalf("unmapped private home workdir = %q, %v", got, err)
+	}
+	p.Home.Mode = profile.HomeModeHost
+	snap = profile.NewIsolatedSnapshot("ubuntu", "img:1", p, rt)
+	got, err = ContainerWorkDir(filepath.Join(env.RealHome, "unmapped"), snap, env, "ubuntu")
+	if err != nil || got != "/home/alice/unmapped" {
+		t.Fatalf("host home workdir = %q, %v", got, err)
+	}
+}
+
+func TestPrepareExecX11DisplayMismatchOmitsX11(t *testing.T) {
+	root := shortTempDir(t)
+	env := testCreateEnv(t, root)
+	snap := testExecSnapshot(t, env, root)
+	rtHost := filepath.Join(env.UserCommon, "runtime", "mismatch")
+	fakeRoot := filepath.Join(root, "host")
+	makeFile(t, hostPath(fakeRoot, "/run/user/1000/.Xauthority"), "x")
+	spec, err := PrepareExec(ExecOptions{
+		Env: env, Container: "ubuntu", Snapshot: snap,
+		SessionEnv:  []string{"DISPLAY=:1"},
+		WorkDirHost: env.RealHome, HostRoot: fakeRoot,
+		RuntimeHostDir: rtHost, Podman: "/bin/podman",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(spec.Argv, " ")
+	if strings.Contains(joined, "--env=DISPLAY") || strings.Contains(joined, "XAUTHORITY") {
+		t.Fatalf("mismatched DISPLAY still passed X11 env: %s", joined)
+	}
+}
+
+func TestEnsureSessionWaitsForSetupAndSurfacesError(t *testing.T) {
+	podmanEnv := []string{"HOME=/x"}
+	// Use RunnerFunc directly for clarity.
+	var calls [][]string
+	responses := []RunResult{
+		{Stdout: "exited\n"},
+		{},
+		{Stdout: "distrobox: Starting...\ncontainer_setup_done\n"},
+	}
+	i := 0
+	runner := RunnerFunc(func(ctx context.Context, argv []string, env []string) (RunResult, error) {
+		calls = append(calls, append([]string(nil), argv...))
+		if i >= len(responses) {
+			t.Fatalf("unexpected call %v", argv)
+		}
+		res := responses[i]
+		i++
+		return res, nil
+	})
+	fixed := time.Date(2026, 12, 17, 12, 0, 0, 123456789, time.UTC)
+	err := EnsureSession(context.Background(), runner, "podman", "ubuntu", podmanEnv, time.Second, time.Millisecond, func() time.Time { return fixed })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 3 {
+		t.Fatalf("calls = %v", calls)
+	}
+	if !reflect.DeepEqual(calls[0], []string{"podman", "inspect", "--type", "container", "--format", "{{.State.Status}}", "ubuntu"}) {
+		t.Fatalf("inspect call = %v", calls[0])
+	}
+	if !reflect.DeepEqual(calls[1], []string{"podman", "start", "ubuntu"}) {
+		t.Fatalf("start call = %v", calls[1])
+	}
+	if !reflect.DeepEqual(calls[2], []string{"podman", "logs", "--since", fixed.Format(time.RFC3339Nano), "ubuntu"}) {
+		t.Fatalf("logs call = %v", calls[2])
+	}
+
+	// Already-running container: no start, logs without --since.
+	calls = nil
+	i = 0
+	responses = []RunResult{
+		{Stdout: "running\n"},
+		{Stdout: "container_setup_done\n"},
+	}
+	if err := EnsureSession(context.Background(), runner, "podman", "ubuntu", podmanEnv, time.Second, time.Millisecond, time.Now); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 2 || !reflect.DeepEqual(calls[1], []string{"podman", "logs", "ubuntu"}) {
+		t.Fatalf("already running calls = %v", calls)
+	}
+
+	// Error: line fails setup.
+	calls = nil
+	i = 0
+	responses = []RunResult{
+		{Stdout: "running\n"},
+		{Stdout: "distrobox: ...\nError: package setup failed\n"},
+	}
+	if err := EnsureSession(context.Background(), runner, "podman", "ubuntu", podmanEnv, time.Second, time.Millisecond, time.Now); err == nil || !strings.Contains(err.Error(), "package setup failed") {
+		t.Fatalf("setup error = %v", err)
+	}
+
+	// Container stopped during setup.
+	calls = nil
+	i = 0
+	responses = []RunResult{
+		{Stdout: "exited\n"},
+		{},
+		{},
+		{Stdout: "exited\n"},
+		{Stderr: "fatal log\n"},
+	}
+	if err := EnsureSession(context.Background(), runner, "podman", "ubuntu", podmanEnv, time.Second, time.Millisecond, time.Now); err == nil || !strings.Contains(err.Error(), "stopped during setup") {
+		t.Fatalf("stopped error = %v", err)
+	}
+}
+
+func TestExecPreservesExactExitStatus(t *testing.T) {
+	dir := shortTempDir(t)
+	script := filepath.Join(dir, "fake-podman")
+	content := "#!/bin/sh\ncase \"$1\" in\n  exec) exit 42 ;;\n  *) exit 99 ;;\nesac\n"
+	makeFile(t, script, content)
+	if err := os.Chmod(script, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	root := shortTempDir(t)
+	env := testCreateEnv(t, root)
+	snap := testExecSnapshot(t, env, root)
+	spec, err := PrepareExec(ExecOptions{
+		Env: env, Container: "ubuntu", Snapshot: snap,
+		SessionEnv:  []string{"TERM=xterm", "SSH_AUTH_SOCK=/secret"},
+		WorkDirHost: env.RealHome, Podman: script,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(spec.Argv[0], spec.Argv[1:]...)
+	cmd.Env = spec.ProcessEnv
+	out, err := cmd.CombinedOutput()
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 42 {
+		t.Fatalf("exec err=%v output=%q, want exit 42", err, out)
+	}
+}

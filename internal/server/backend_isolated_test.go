@@ -1,0 +1,414 @@
+package server_test
+
+import (
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+
+	"github.com/canonical/distrobox-snap/internal/profile"
+	"github.com/canonical/distrobox-snap/internal/protocol"
+	"github.com/canonical/distrobox-snap/internal/server"
+	"github.com/canonical/distrobox-snap/internal/snapenv"
+)
+
+func isolatedTestSnapEnv(t *testing.T) snapenv.Env {
+	t.Helper()
+	root := t.TempDir()
+	home := filepath.Join(root, "home", "alice")
+	common := filepath.Join(home, "snap", "distrobox", "common")
+	snapRoot := filepath.Join(root, "snaproot")
+	scripts := filepath.Join(common, "distrobox-scripts")
+	for _, d := range []string{
+		home, common, scripts,
+		filepath.Join(snapRoot, "bin"),
+		filepath.Join(snapRoot, "etc", "containers"),
+		filepath.Join(snapRoot, "usr", "share", "containers"),
+	} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(scripts, "distrobox-init"), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return snapenv.Env{
+		SnapName:   "distrobox",
+		Instance:   "distrobox",
+		Revision:   "x1",
+		SnapRoot:   snapRoot,
+		UserCommon: common,
+		UserData:   filepath.Join(home, "snap", "distrobox", "x1"),
+		RealHome:   home,
+		RuntimeDir: "/run/user/1000/snap.distrobox",
+		App:        "toolboxd",
+	}
+}
+
+func writeIsolatedConfig(t *testing.T, env snapenv.Env, modify func(*profile.IsolatedProfile)) string {
+	t.Helper()
+	cfg := profile.Default()
+	if modify != nil {
+		modify(&cfg.Isolated)
+	}
+	path := env.ProfileConfigPath()
+	if err := profile.Save(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func minimalIsolatedProfile() profile.IsolatedProfile {
+	p := profile.DefaultIsolated()
+	p.Devices.GPU = false
+	p.Display.Wayland = false
+	p.Audio.PipeWire = false
+	p.Audio.Pulse = false
+	return p
+}
+
+func writeSnapshotFor(t *testing.T, env snapenv.Env, container string, p profile.IsolatedProfile, rt profile.Runtime) {
+	t.Helper()
+	snap := profile.NewIsolatedSnapshot(container, "localhost/ubuntu-toolbox:26.04", p, rt)
+	path, err := env.ContainerProfilePath(container)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := profile.SaveSnapshot(path, snap); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDistroboxBackendAutoCreatesIsolatedByDefault(t *testing.T) {
+	env := isolatedTestSnapEnv(t)
+	p := minimalIsolatedProfile()
+	configPath := writeIsolatedConfig(t, env, func(ip *profile.IsolatedProfile) { *ip = p })
+	var mu sync.Mutex
+	created := false
+	var calls []string
+	createLock := filepath.Join(t.TempDir(), "create.lock")
+	runner := &fakeRunner{run: func(ctx context.Context, argv []string, commandEnv []string) (server.RunResult, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		cmd := strings.Join(argv, " ")
+		calls = append(calls, cmd)
+		switch {
+		case cmd == "podman container exists ubuntu":
+			if created {
+				return server.RunResult{ExitCode: 0}, nil
+			}
+			return server.RunResult{ExitCode: 1}, nil
+		case cmd == "podman image exists localhost/ubuntu-toolbox:26.04":
+			return server.RunResult{ExitCode: 0}, nil
+		case strings.Contains(cmd, " create "):
+			created = true
+			for _, want := range []string{
+				"--name ubuntu",
+				"--label distrobox.snap.profile=isolated",
+				"--label manager=distrobox",
+				"--label distrobox.version=2",
+				"--label distrobox.unshare_groups=0",
+				"--userns keep-id:size=65536",
+				"--user root:root",
+				"--cap-add SYS_ADMIN",
+				"--entrypoint /usr/bin/entrypoint",
+				"/dev/null:/run/.distrobox.rootless:ro",
+				"HOME=/home/alice",
+				"CONTAINER_ID=ubuntu",
+				"TERMINFO_DIRS=/usr/share/terminfo",
+			} {
+				if !strings.Contains(cmd, want) {
+					t.Errorf("isolated create argv missing %q: %s", want, cmd)
+				}
+			}
+			for _, bad := range []string{
+				"--privileged", "--pid=host", "--ipc=host", "--network host",
+				"label=disable", "apparmor=unconfined", "unmask=all", "/run/host",
+				"distrobox-host-exec", "distrobox-export",
+			} {
+				if strings.Contains(cmd, bad) {
+					t.Errorf("isolated create argv contains forbidden %q: %s", bad, cmd)
+				}
+			}
+			envMap := mapOf(commandEnv)
+			for _, secret := range []string{"SSH_AUTH_SOCK", "DBUS_SESSION_BUS_ADDRESS", "ARBITRARY_SECRET", "SNAP"} {
+				if _, ok := envMap[secret]; ok {
+					t.Errorf("isolated create env leaked %s", secret)
+				}
+			}
+			return server.RunResult{ExitCode: 0}, nil
+		case cmd == "podman inspect --type container --format {{.State.Status}} ubuntu":
+			return server.RunResult{Stdout: "running\n"}, nil
+		case cmd == "podman logs ubuntu":
+			return server.RunResult{Stdout: "container_setup_done\n"}, nil
+		default:
+			t.Fatalf("unexpected command %q", argv)
+			return server.RunResult{}, nil
+		}
+	}}
+	ensurer := &fakeSeedEnsurer{ensure: func(ctx context.Context, image, container string) error {
+		f, err := os.OpenFile(createLock, os.O_CREATE|os.O_RDWR, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		_ = f.Close()
+		if !errors.Is(err, syscall.EWOULDBLOCK) {
+			t.Errorf("create lock not held during seed import: %v", err)
+		}
+		return nil
+	}}
+	snapEnv := env
+	b := &server.DistroboxBackend{
+		Binary:            "distrobox-wrapper",
+		PodmanBinary:      "podman",
+		Env:               []string{"HOME=" + env.RealHome, "DISTROBOX_SNAP_APP=toolboxd"},
+		SnapEnv:           &snapEnv,
+		ProfileConfigPath: configPath,
+		WorkDir:           env.RealHome,
+		LockPath:          createLock,
+		SeedImporter:      ensurer,
+		Runner:            runner,
+		UID:               1000,
+		GID:               1000,
+		HostRoot:          "/",
+		SetupPollInterval: 1,
+	}
+	sessionEnv := []string{
+		"HOME=" + env.RealHome,
+		"TERM=xterm-256color",
+		"SSH_AUTH_SOCK=/run/user/1000/openssh_agent",
+		"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus",
+		"ARBITRARY_SECRET=leak",
+		"DISTROBOX_SNAP_APP=toolboxd",
+	}
+	cmd, err := b.CommandWithEnv("ubuntu", sessionEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cmd.Args) < 2 || cmd.Args[0] != "podman" || cmd.Args[1] != "exec" {
+		t.Fatalf("isolated session command = %v", cmd.Args)
+	}
+	if cmd.Dir != env.RealHome {
+		t.Fatalf("cmd.Dir = %q, want %q", cmd.Dir, env.RealHome)
+	}
+	joined := strings.Join(cmd.Args, " ")
+	if !strings.Contains(joined, "--user alice") || !strings.Contains(joined, "--workdir /home/alice") {
+		t.Fatalf("isolated exec argv missing user/workdir: %v", cmd.Args)
+	}
+	for _, bad := range []string{"SSH_AUTH_SOCK", "DBUS_SESSION_BUS_ADDRESS", "ARBITRARY_SECRET"} {
+		if strings.Contains(joined, bad) {
+			t.Errorf("isolated exec argv leaked %s: %s", bad, joined)
+		}
+	}
+	cmdEnv := mapOf(cmd.Env)
+	for _, secret := range []string{"SSH_AUTH_SOCK", "DBUS_SESSION_BUS_ADDRESS", "ARBITRARY_SECRET"} {
+		if _, ok := cmdEnv[secret]; ok {
+			t.Errorf("isolated exec process env leaked %s", secret)
+		}
+	}
+	if calls := ensurer.recorded(); len(calls) != 1 || calls[0].image != server.DefaultToolboxImage || calls[0].container != "ubuntu" {
+		t.Fatalf("seed calls = %+v", calls)
+	}
+	snapPath, _ := env.ContainerProfilePath("ubuntu")
+	snap, err := profile.LoadSnapshot(snapPath, "ubuntu", env.RealHome)
+	if err != nil {
+		t.Fatalf("snapshot after isolated auto-create: %v", err)
+	}
+	if snap.Profile != profile.ProfileIsolated || snap.Runtime.User != "alice" {
+		t.Fatalf("snapshot = %+v", snap)
+	}
+}
+
+func TestDistroboxBackendExistingContainerRoutingByLabel(t *testing.T) {
+	cases := []struct {
+		name   string
+		labels map[string]string
+	}{
+		{"legacy unlabeled classic", nil},
+		{"explicit classic", map[string]string{"distrobox.snap.profile": "classic"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := &fakeRunner{run: func(ctx context.Context, argv []string, commandEnv []string) (server.RunResult, error) {
+				cmd := strings.Join(argv, " ")
+				switch cmd {
+				case "podman container exists ubuntu":
+					return server.RunResult{ExitCode: 0}, nil
+				case "podman inspect --type container --format json ubuntu":
+					return inspectLabelsResult(tc.labels), nil
+				default:
+					t.Fatalf("unexpected command %q (legacy/classic must not be recreated)", argv)
+					return server.RunResult{}, nil
+				}
+			}}
+			b := &server.DistroboxBackend{
+				Binary:            "distrobox-wrapper",
+				PodmanBinary:      "podman",
+				Env:               []string{"HOME=/home/alice", "DISTROBOX_SNAP_APP=toolboxd"},
+				ProfileConfigPath: classicProfileConfig(t),
+				Runner:            runner,
+			}
+			cmd, err := b.Command("ubuntu")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(cmd.Args) != 3 || cmd.Args[0] != "distrobox-wrapper" || cmd.Args[1] != "enter" || cmd.Args[2] != "ubuntu" {
+				t.Fatalf("classic route command = %v", cmd.Args)
+			}
+			if calls := runner.recorded(); len(calls) != 2 {
+				t.Fatalf("calls = %v, want exists+inspect only", calls)
+			}
+		})
+	}
+}
+
+func TestDistroboxBackendExistingIsolatedLabelUsesDirectExecEvenWithClassicDefault(t *testing.T) {
+	env := isolatedTestSnapEnv(t)
+	p := minimalIsolatedProfile()
+	configPath := writeIsolatedConfig(t, env, func(ip *profile.IsolatedProfile) { *ip = p })
+	rt := profile.Runtime{UID: 1000, User: "alice", UserHome: "/home/alice", HostHome: env.RealHome}
+	writeSnapshotFor(t, env, "ubuntu", p, rt)
+	runner := &fakeRunner{run: func(ctx context.Context, argv []string, commandEnv []string) (server.RunResult, error) {
+		cmd := strings.Join(argv, " ")
+		switch cmd {
+		case "podman container exists ubuntu":
+			return server.RunResult{ExitCode: 0}, nil
+		case "podman inspect --type container --format json ubuntu":
+			return inspectLabelsResult(map[string]string{"distrobox.snap.profile": "isolated"}), nil
+		case "podman inspect --type container --format {{.State.Status}} ubuntu":
+			return server.RunResult{Stdout: "running\n"}, nil
+		case "podman logs ubuntu":
+			return server.RunResult{Stdout: "container_setup_done\n"}, nil
+		default:
+			t.Fatalf("unexpected command %q", argv)
+			return server.RunResult{}, nil
+		}
+	}}
+	snapEnv := env
+	b := &server.DistroboxBackend{
+		Binary:            "distrobox-wrapper",
+		PodmanBinary:      "podman",
+		Env:               []string{"HOME=" + env.RealHome, "DISTROBOX_SNAP_APP=toolboxd"},
+		SnapEnv:           &snapEnv,
+		ProfileConfigPath: configPath,
+		WorkDir:           env.RealHome,
+		Runner:            runner,
+		UID:               1000,
+		GID:               1000,
+	}
+	cmd, err := b.CommandWithEnv("ubuntu", []string{"HOME=" + env.RealHome, "TERM=xterm"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cmd.Args) < 2 || cmd.Args[0] != "podman" || cmd.Args[1] != "exec" {
+		t.Fatalf("command = %v, want direct podman exec", cmd.Args)
+	}
+}
+
+func TestDistroboxBackendIsolatedDirectExecExitStatus(t *testing.T) {
+	env := isolatedTestSnapEnv(t)
+	p := minimalIsolatedProfile()
+	configPath := writeIsolatedConfig(t, env, func(ip *profile.IsolatedProfile) { *ip = p })
+	rt := profile.Runtime{UID: 1000, User: "alice", UserHome: "/home/alice", HostHome: env.RealHome}
+	writeSnapshotFor(t, env, "ubuntu", p, rt)
+	script := filepath.Join(t.TempDir(), "fake-podman")
+	content := `#!/bin/sh
+case "$*" in
+  "container exists ubuntu") exit 0 ;;
+  "inspect --type container --format json ubuntu")
+    printf '%s' '[{"Config":{"Labels":{"distrobox.snap.profile":"isolated"}}}]' ;;
+  "inspect --type container --format {{.State.Status}} ubuntu") echo running ;;
+  logs*) echo container_setup_done ;;
+  exec*) exit 42 ;;
+  *) exit 99 ;;
+esac
+`
+	if err := os.WriteFile(script, []byte(content), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	snapEnv := env
+	b := &server.DistroboxBackend{
+		PodmanBinary:      script,
+		SnapEnv:           &snapEnv,
+		ProfileConfigPath: configPath,
+		WorkDir:           env.RealHome,
+		UID:               1000,
+		GID:               1000,
+	}
+	sessionEnv := []string{
+		"PATH=/usr/bin:/bin",
+		"HOME=" + env.RealHome,
+		"TERM=xterm-256color",
+		"SSH_AUTH_SOCK=/secret",
+		"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus",
+	}
+	cmd, err := b.CommandWithEnv("ubuntu", sessionEnv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(cmd.Args, " ")
+	if !strings.Contains(joined, "--user alice") || !strings.Contains(joined, "--env=TERM=xterm-256color") {
+		t.Fatalf("direct exec args = %v", cmd.Args)
+	}
+	if strings.Contains(joined, "SSH_AUTH_SOCK") || strings.Contains(joined, "DBUS_SESSION_BUS_ADDRESS") {
+		t.Fatalf("direct exec args leaked secrets: %v", cmd.Args)
+	}
+	if err := cmd.Run(); err != nil {
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 42 {
+			t.Fatalf("direct podman exec exit = %v, want 42", err)
+		}
+	} else {
+		t.Fatal("direct podman exec exited 0, want 42")
+	}
+}
+
+func TestDistroboxBackendIsolatedRejectsMissingSnapshot(t *testing.T) {
+	env := isolatedTestSnapEnv(t)
+	p := minimalIsolatedProfile()
+	configPath := writeIsolatedConfig(t, env, func(ip *profile.IsolatedProfile) { *ip = p })
+	runner := &fakeRunner{run: func(ctx context.Context, argv []string, commandEnv []string) (server.RunResult, error) {
+		cmd := strings.Join(argv, " ")
+		switch cmd {
+		case "podman container exists ubuntu":
+			return server.RunResult{ExitCode: 0}, nil
+		case "podman inspect --type container --format json ubuntu":
+			return inspectLabelsResult(map[string]string{"distrobox.snap.profile": "isolated"}), nil
+		default:
+			t.Fatalf("unexpected command %q", argv)
+			return server.RunResult{}, nil
+		}
+	}}
+	snapEnv := env
+	b := &server.DistroboxBackend{
+		PodmanBinary:      "podman",
+		SnapEnv:           &snapEnv,
+		ProfileConfigPath: configPath,
+		WorkDir:           env.RealHome,
+		Runner:            runner,
+		UID:               1000,
+		GID:               1000,
+	}
+	if _, err := b.CommandWithEnv("ubuntu", []string{"HOME=" + env.RealHome}); err == nil || !strings.Contains(err.Error(), "snapshot") {
+		t.Fatalf("missing snapshot error = %v", err)
+	}
+}
+
+func TestBuildChildEnvStillPreservesClassicBaseAndClientOverlay(t *testing.T) {
+	// Regression check that altering isolated exec environment did not change
+	// the shared BuildChildEnv behavior used by classic sessions.
+	env, err := server.BuildChildEnv([]string{"PATH=/bin", "DBUS_SESSION_BUS_ADDRESS=unix:path=/x"}, []protocol.EnvVar{{Key: "TERM", Value: "xterm"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := mapOf(env)
+	if m["TERM"] != "xterm" || m["DBUS_SESSION_BUS_ADDRESS"] != "unix:path=/x" {
+		t.Fatalf("BuildChildEnv = %v", env)
+	}
+}

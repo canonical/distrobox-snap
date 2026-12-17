@@ -2,6 +2,7 @@ package server_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/canonical/distrobox-snap/internal/profile"
 	"github.com/canonical/distrobox-snap/internal/protocol"
 	"github.com/canonical/distrobox-snap/internal/seedimport"
 	"github.com/canonical/distrobox-snap/internal/server"
@@ -47,6 +49,35 @@ func (r *fakeRunner) recorded() []recordedCall {
 	return out
 }
 
+func classicProfileConfig(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	home := filepath.Join(dir, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "toolbox-profile.json")
+	cfg := profile.Default()
+	cfg.DefaultProfile = profile.ProfileClassic
+	if err := profile.Save(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func inspectLabelsResult(labels map[string]string) server.RunResult {
+	if labels == nil {
+		labels = map[string]string{}
+	}
+	data, err := json.Marshal([]map[string]any{
+		{"Config": map[string]any{"Labels": labels}},
+	})
+	if err != nil {
+		panic(err)
+	}
+	return server.RunResult{Stdout: string(data)}
+}
+
 func mapOf(env []string) map[string]string {
 	m := make(map[string]string, len(env))
 	for _, e := range env {
@@ -74,11 +105,12 @@ func TestDistroboxBackendAutoCreatesMissingContainerOffline(t *testing.T) {
 		}
 	}
 	b := &server.DistroboxBackend{
-		Binary:       "distrobox-wrapper",
-		PodmanBinary: "podman",
-		Env:          env,
-		LockPath:     filepath.Join(t.TempDir(), "create.lock"),
-		Runner:       &runner,
+		Binary:            "distrobox-wrapper",
+		PodmanBinary:      "podman",
+		Env:               env,
+		ProfileConfigPath: classicProfileConfig(t),
+		LockPath:          filepath.Join(t.TempDir(), "create.lock"),
+		Runner:            &runner,
 	}
 	cmd, err := b.Command("ubuntu")
 	if err != nil {
@@ -114,10 +146,15 @@ func TestDistroboxBackendAutoCreatesMissingContainerOffline(t *testing.T) {
 func TestDistroboxBackendChildEnvIncludesSessionDisplayVars(t *testing.T) {
 	var runner fakeRunner
 	runner.run = func(ctx context.Context, argv []string, commandEnv []string) (server.RunResult, error) {
-		if strings.Join(argv, " ") != "podman container exists ubuntu" {
+		switch strings.Join(argv, " ") {
+		case "podman container exists ubuntu":
+			return server.RunResult{ExitCode: 0}, nil
+		case "podman inspect --type container --format json ubuntu":
+			return inspectLabelsResult(nil), nil
+		default:
 			t.Fatalf("unexpected command %q", argv)
+			return server.RunResult{}, nil
 		}
-		return server.RunResult{ExitCode: 0}, nil
 	}
 	clientEnv := []protocol.EnvVar{
 		{Key: "TERM", Value: "xterm-256color"},
@@ -160,10 +197,15 @@ func TestDistroboxBackendChildEnvIncludesSessionDisplayVars(t *testing.T) {
 func TestDistroboxBackendSessionWorkDirUsesValidatedHome(t *testing.T) {
 	var runner fakeRunner
 	runner.run = func(ctx context.Context, argv []string, commandEnv []string) (server.RunResult, error) {
-		if strings.Join(argv, " ") != "podman container exists ubuntu" {
+		switch strings.Join(argv, " ") {
+		case "podman container exists ubuntu":
+			return server.RunResult{ExitCode: 0}, nil
+		case "podman inspect --type container --format json ubuntu":
+			return inspectLabelsResult(nil), nil
+		default:
 			t.Fatalf("unexpected command %q", argv)
+			return server.RunResult{}, nil
 		}
-		return server.RunResult{ExitCode: 0}, nil
 	}
 	b := &server.DistroboxBackend{
 		Binary:       "distrobox-wrapper",
@@ -278,12 +320,13 @@ func TestDistroboxBackendImportsSeedBeforeCreate(t *testing.T) {
 		return nil
 	}}
 	b := &server.DistroboxBackend{
-		Binary:       "distrobox-wrapper",
-		PodmanBinary: "podman",
-		Env:          []string{"HOME=/home/alice", "DISTROBOX_SNAP_APP=toolboxd"},
-		LockPath:     createLock,
-		SeedImporter: ensurer,
-		Runner:       runner,
+		Binary:            "distrobox-wrapper",
+		PodmanBinary:      "podman",
+		Env:               []string{"HOME=/home/alice", "DISTROBOX_SNAP_APP=toolboxd"},
+		ProfileConfigPath: classicProfileConfig(t),
+		LockPath:          createLock,
+		SeedImporter:      ensurer,
+		Runner:            runner,
 	}
 	cmd, err := b.Command("ubuntu")
 	if err != nil {
@@ -363,9 +406,10 @@ func TestDistroboxBackendExistingImageCallsSeedServiceThenCreates(t *testing.T) 
 	}}
 	ensurer := &fakeSeedEnsurer{}
 	b := &server.DistroboxBackend{
-		PodmanBinary: "podman",
-		SeedImporter: ensurer,
-		Runner:       runner,
+		PodmanBinary:      "podman",
+		ProfileConfigPath: classicProfileConfig(t),
+		SeedImporter:      ensurer,
+		Runner:            runner,
 	}
 	if _, err := b.Command("ubuntu"); err != nil {
 		t.Fatalf("Command with existing image: %v", err)
@@ -431,10 +475,11 @@ func TestDistroboxBackendCallsSeedImportOverSocket(t *testing.T) {
 		}
 	}}
 	b := &server.DistroboxBackend{
-		PodmanBinary: "podman",
-		LockPath:     createLock,
-		SeedImporter: &seedimport.Client{SocketPath: socketPath},
-		Runner:       runner,
+		PodmanBinary:      "podman",
+		ProfileConfigPath: classicProfileConfig(t),
+		LockPath:          createLock,
+		SeedImporter:      &seedimport.Client{SocketPath: socketPath},
+		Runner:            runner,
 	}
 	if _, err := b.Command("ubuntu"); err != nil {
 		t.Fatalf("Command: %v", err)
@@ -454,17 +499,22 @@ func TestDistroboxBackendCallsSeedImportOverSocket(t *testing.T) {
 
 func TestDistroboxBackendExistingContainerSkipsCreate(t *testing.T) {
 	runner := fakeRunner{run: func(ctx context.Context, argv []string, env []string) (server.RunResult, error) {
-		if strings.Join(argv, " ") != "podman container exists ubuntu" {
+		switch strings.Join(argv, " ") {
+		case "podman container exists ubuntu":
+			return server.RunResult{ExitCode: 0}, nil
+		case "podman inspect --type container --format json ubuntu":
+			return inspectLabelsResult(nil), nil
+		default:
 			t.Fatalf("unexpected command %q", argv)
 		}
-		return server.RunResult{ExitCode: 0}, nil
+		return server.RunResult{}, nil
 	}}
 	b := &server.DistroboxBackend{PodmanBinary: "podman", Runner: &runner}
 	if _, err := b.Command("ubuntu"); err != nil {
 		t.Fatalf("Command: %v", err)
 	}
-	if calls := runner.recorded(); len(calls) != 1 {
-		t.Fatalf("calls = %#v, want only container existence check", calls)
+	if calls := runner.recorded(); len(calls) != 2 {
+		t.Fatalf("calls = %#v, want existence + legacy label inspection", calls)
 	}
 }
 
@@ -505,7 +555,7 @@ func TestDistroboxBackendCreateFailureUnlocks(t *testing.T) {
 		}
 	}
 	lock := filepath.Join(t.TempDir(), "create.lock")
-	b := &server.DistroboxBackend{PodmanBinary: "podman", LockPath: lock, Runner: &runner}
+	b := &server.DistroboxBackend{PodmanBinary: "podman", ProfileConfigPath: classicProfileConfig(t), LockPath: lock, Runner: &runner}
 	if _, err := b.Command("ubuntu"); err == nil || !strings.Contains(err.Error(), "create failed") {
 		t.Fatalf("Command error = %v, want create failure", err)
 	}
@@ -556,6 +606,8 @@ func TestDistroboxBackendConcurrentAutoCreateOnce(t *testing.T) {
 				return server.RunResult{ExitCode: 0}, nil
 			}
 			return server.RunResult{ExitCode: 1}, nil
+		case "podman inspect --type container --format json ubuntu":
+			return inspectLabelsResult(nil), nil
 		case "podman image exists localhost/ubuntu-toolbox:26.04":
 			return server.RunResult{ExitCode: 0}, nil
 		case "distrobox create --name ubuntu --image localhost/ubuntu-toolbox:26.04 --yes":
@@ -570,9 +622,10 @@ func TestDistroboxBackendConcurrentAutoCreateOnce(t *testing.T) {
 	}
 	lock := filepath.Join(t.TempDir(), "nested", "create.lock")
 	b := &server.DistroboxBackend{
-		PodmanBinary: "podman",
-		LockPath:     lock,
-		Runner:       &runner,
+		PodmanBinary:      "podman",
+		ProfileConfigPath: classicProfileConfig(t),
+		LockPath:          lock,
+		Runner:            &runner,
 	}
 	var wg sync.WaitGroup
 	errs := make(chan error, 8)
