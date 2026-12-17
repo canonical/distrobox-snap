@@ -11,7 +11,9 @@ file-capped uidmap helpers, nested container AppArmor profile). The
 the local offline image, and pairs with the static `toolbox-shell`
 client through the `toolbox` snapd interface. `toolboxd` also filters
 the globally enabled user-manager starts so only real extrausers
-desktop accounts run it.
+desktop accounts run it. A future `ubuntu-toolbox-seed` content snap is
+mounted read-only at `$SNAP/seed` for per-user native overlayfs import
+(R2b format and import helper are still pending).
 
 ## Repository layout
 
@@ -41,8 +43,11 @@ desktop accounts run it.
   arm64): `distrobox` CLI, `toolboxd` user service (`daemon: simple`,
   `daemon-scope: user`, `restart-condition: on-failure`, app-level
   `toolbox` slot, plugs `home`, `network`, `network-bind`,
-  `rootless-container`) and privilege-free `toolbox-shell` client;
-  top-level `toolbox` slot declares the `toolbox` interface.
+  `rootless-container`, `ubuntu-toolbox-seed`) and privilege-free
+  `toolbox-shell` client; top-level `toolbox` slot declares the
+  `toolbox` interface and top-level `ubuntu-toolbox-seed` content plug
+  targets `$SNAP/seed` read-only (plugged by `distrobox` and `toolboxd`,
+  not `toolbox-shell`).
   `grade: devel` remains until the VM/interface checks complete.
 - `snap/patches/distrobox-v2-snap.patch` — minimal upstream patch for
   refresh-stable executable paths, offline icon generation, unreadable
@@ -77,18 +82,16 @@ The patch makes these upstream v2 behaviors snap-safe:
 ## Podman stack and confinement configuration
 
 `snap/snapcraft.yaml` stages `podman`, `conmon`, `crun`, `passt`,
-`catatonit`, `netavark`, `aardvark-dns`, `fuse-overlayfs`,
+`catatonit`, `netavark`, `aardvark-dns`,
 `golang-github-containers-common` and `ca-certificates` from the core26
 archive. `uidmap` binaries are explicitly excluded; the wrapper links
 `/var/lib/snapd/hostfs/usr/bin/newuidmap` and `newgidmap` (file-capped
-host helpers) into `$SNAP_USER_COMMON/bin`. `fuse-overlayfs` is needed
-for the R2 read-only root-owned additional image store path (native
-rootless overlay fails there); `fuse3`'s setuid `fusermount3` and legacy
-mount helpers are removed, keeping only the necessary `libfuse3` library
-because rootless `fuse-overlayfs` mounts directly from the user
-namespace. Docs, manuals, completions, systemd units, `podman-testing`,
-`quadlet`, netavark's connection tester and the apt-pulled CNI plugins
-are pruned.
+host helpers) into `$SNAP_USER_COMMON/bin`. No `fuse-overlayfs`,
+`libfuse3` or setuid FUSE helpers are staged: storage uses the native
+kernel overlayfs driver with per-user writable storage, and the future
+offline seed content is imported into that per-user store (R2b/R4).
+Docs, manuals, completions, systemd units, `podman-testing`, `quadlet`,
+netavark's connection tester and the apt-pulled CNI plugins are pruned.
 
 The archive `libsubid5` opens `/etc/subuid` and `/etc/subgid` with
 `O_NOFOLLOW` and rejects Ubuntu Core's symlinks to the writable
@@ -107,19 +110,14 @@ snap rather than the base or archive copy.
 On revision change (stamp file under `$SNAP_USER_COMMON`) the distrobox
 wrapper writes:
 
-- `$SNAP_USER_COMMON/.config/containers/storage.conf` — overlay driver,
-  `runroot`/`graphroot` under `$SNAP_USER_COMMON` so containers survive
-  refreshes, `skip_mount_home = "true"`, `force_mask = "shared"`, and
-  `mount_program = "/snap/<instance>/current/usr/bin/fuse-overlayfs"`
-  (stable across refreshes). When a populated read-only store exists at
-  `/var/lib/containers/storage` (checked via
-  `overlay-images/images.json`), `[storage.options]` adds
-  `additionalimagestores = ["/var/lib/containers/storage"]`; a missing
-  or empty store is omitted so the local CLI works before the seeded
-  image appears. Store presence is part of the provisioning stamp, so
-  config regenerates when it appears/disappears and on revision changes
-  (revisioned containers.conf paths update while the fuse-overlayfs
-  mount_program and patched libsubid library order stay stable).
+- `$SNAP_USER_COMMON/.config/containers/storage.conf` — native kernel
+  `overlay` driver using only the per-user writable `runroot`/`graphroot`
+  under `$SNAP_USER_COMMON` (so containers survive refreshes; the
+  snap-confined path is kept, not real `~/.local/share/containers`),
+  with `skip_mount_home = "true"`. No `mount_program`, `force_mask` or
+  `additionalimagestores` are emitted; the shared RO store/fuse design
+  was superseded in favor of per-user native overlay import from the
+  future seed content snap.
 - `$SNAP_USER_COMMON/.config/containers/apps/<app>/containers.conf` —
   `keyring = false`, `runtime = "crun"` mapped to
   `$SNAP/bin/crun-wrapper-<app>`, `default_rootless_network_cmd`/
@@ -131,14 +129,25 @@ wrapper writes:
   updates are picked up).
 
 The `distrobox` app and the `toolboxd` app both plug `home`, `network`,
-`network-bind` and `rootless-container` (the super-privileged C1
-container policy, replacing plain `userns`); `toolboxd` additionally
+`network-bind`, `rootless-container` (the super-privileged C1 container
+policy, replacing plain `userns`) and `ubuntu-toolbox-seed` (content
+`ubuntu-toolbox-seed`, read-only target `$SNAP/seed`, provider to be
+connected by the future seed snap/gadget); `toolboxd` additionally
 carries the app-level `toolbox` slot (the interface supplies
 bind/listen/accept seccomp). The `toolbox-shell` app deliberately has
 no container privileges and no plugs.
 Do not enable Podman's systemd cgroup manager or grant session D-Bus
 `StartTransientUnit`: C1 showed that is a sandbox escape. `toolboxd`
 does not use the session D-Bus.
+
+Podman 5.7's containers/image policy lookup uses
+`$HOME/.config/containers/policy.json` or `/etc/containers/policy.json`
+and ignores `XDG_CONFIG_HOME`. The `podman` wrapper therefore runs
+Podman with `HOME=$SNAP_USER_COMMON`, where provisioning creates
+`.config/containers/policy.json` as a symlink to the packaged
+`$SNAP/etc/containers/policy.json`; no hidden file is created in the
+real user home. `distrobox` and `toolboxd` themselves keep the real
+HOME for container bind/home semantics.
 
 ## toolboxd user service and offline auto-create
 
@@ -395,10 +404,11 @@ client raw-mode restoration on exit/error/disconnect/signal, stalled-stdout
 SIGTERM, cancelable stdin pump including fds above `FD_SETSIZE`, local
 `SIGWINCH` translation, and trailing output/exit-code propagation.
 
-Wrapper coverage additionally includes containers/storage config
-generation (fuse-overlayfs mount_program, force_mask, conditional
-additionalimagestores and regeneration when the store appears or
-disappears), revision-change regeneration, per-app config isolation,
+Wrapper coverage additionally includes native overlay containers/storage
+config generation (per-user graphroot/runroot, no fuse/shared-store
+options), Podman HOME pointing at the snap-owned policy.json symlink
+(without creating real-home config), revision-change regeneration,
+per-app config isolation,
 `SNAP_*`/`LD_*`/`DBX_*`/`CONTAINERS_*` env scrubbing, stable
 `DISTROBOX_PATH` and helper-script paths, crun wrapper path/profile
 resolution (including parallel instances and `toolboxd`), OCI config
@@ -435,18 +445,15 @@ greeter/wizard names/homes, disabled shells and mismatched
   `libsubid.so.5` and reports/uses the full subordinate-ID mappings
   (`0 1000 1` plus the `65536` range) for `podman info`, pause and
   container creation.
-- Strict-snap fuse-overlayfs checks: the current `rootless-container`
-  interface has no `/dev/fuse rw,` AppArmor rule and no udev/device-cgroup
-  fuse tag (`KERNEL=="fuse"`), and its mount rule only allows fstype
-  `overlay,tmpfs,proc,sysfs,devpts,mqueue,cgroup2` to
-  `@{HOME}/snap/@{SNAP_INSTANCE_NAME}/**`. `fuse-overlayfs` mounts with
-  fstype `fuse.fuse-overlayfs` (direct mount syscall with options
-  including `nodev`/`noatime`), so the interface needs `/dev/fuse rw,`,
-  a fuse udev/device-cgroup rule, and a mount rule allowing
-  `fuse.*`/`fuse.fuse-overlayfs` to the snap storage paths (and runtime
-  target if FUSE mounts ever land there). libfuse also invokes
-  `/bin/mount -i -f` after a direct mount to update mtab; check the strict
-  profile denial and whether it is harmless or needs a scoped rule.
+- Offline seed import is not implemented yet: waiting on the R2b
+  `ubuntu-toolbox-seed` format (likely uncompressed OCI dir or archive
+  under `$SNAP/seed`), an import helper into the per-user native overlay
+  graphroot, and R4 wiring of `toolboxd` auto-create to that seed.
+- V3 live checks: content interface mount visible read-only at
+  `$SNAP/seed` for `distrobox` and `toolboxd` (not `toolbox-shell`),
+  per-user native overlay import/run, and Podman pull/create using the
+  snap-owned policy.json via the wrapper HOME override without touching
+  the real hidden home config.
 - Terminal integration (Ptyxis, OSC 777 emitted by the container shell
   environment).
 - Host desktop entry/icon visibility: the wrapper keeps XDG config/data

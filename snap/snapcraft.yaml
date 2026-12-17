@@ -9,9 +9,10 @@ description: |
   networking; no host-root daemon is used.
 
   Includes the per-user toolboxd service and static toolbox-shell
-  client behind the toolbox interface. The snap stays graded devel
-  until real rootless container creation and the toolbox interface
-  are verified in a VM.
+  client behind the toolbox interface, plus a read-only content plug
+  at $SNAP/seed for the future ubuntu-toolbox-seed offline image. The
+  snap stays graded devel until real rootless container creation and
+  the toolbox interface are verified in a VM.
 confinement: strict
 grade: devel
 
@@ -36,6 +37,7 @@ apps:
       - network
       - network-bind
       - rootless-container
+      - ubuntu-toolbox-seed
   toolboxd:
     command: bin/toolboxd
     daemon: simple
@@ -51,12 +53,22 @@ apps:
       - network
       - network-bind
       - rootless-container
+      - ubuntu-toolbox-seed
   toolbox-shell:
     command: bin/toolbox-shell
 
 slots:
   toolbox:
     interface: toolbox
+
+plugs:
+  # Read-only mount point for the offline seed provided by the future
+  # ubuntu-toolbox-seed content snap. Both container-owning apps plug it;
+  # toolbox-shell deliberately does not.
+  ubuntu-toolbox-seed:
+    interface: content
+    content: ubuntu-toolbox-seed
+    target: $SNAP/seed
 
 parts:
   toolbox-tools:
@@ -202,7 +214,6 @@ parts:
       - podman
       - conmon
       - crun
-      - fuse-overlayfs
       - passt
       - catatonit
       - netavark
@@ -222,16 +233,6 @@ parts:
       # Use crun only; drop a fallback runc binary if the resolver pulled it.
       rm -f "${CRAFT_PART_INSTALL}/usr/sbin/runc" \
             "${CRAFT_PART_INSTALL}/usr/bin/runc"
-      # fuse-overlayfs is staged for the read-only additional image store
-      # path (R2). It only needs libfuse3; drop fuse3's setuid fusermount3
-      # helper and legacy mount helpers because rootless fuse-overlayfs
-      # mounts directly from the user namespace (no setuid helper in snap).
-      rm -f "${CRAFT_PART_INSTALL}/usr/bin/fusermount3" \
-            "${CRAFT_PART_INSTALL}/usr/bin/fusermount" \
-            "${CRAFT_PART_INSTALL}/usr/sbin/mount.fuse3" \
-            "${CRAFT_PART_INSTALL}/usr/sbin/mount.fuse" \
-            "${CRAFT_PART_INSTALL}/etc/fuse.conf"
-      rm -rf "${CRAFT_PART_INSTALL}/usr/share/initramfs-tools"
       # libsubid comes from the patched-libsubid part, not the archive
       # libsubid5 package pulled by podman; drop the unpatched copies so
       # the patched library cannot be shadowed or collide at staging.

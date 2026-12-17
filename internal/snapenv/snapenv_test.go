@@ -49,25 +49,6 @@ func testEnv(t *testing.T, app string) Env {
 		RealHome:   home,
 		RuntimeDir: "/run/user/1000/snap.distrobox",
 		App:        app,
-		ImageStore: filepath.Join(root, "imagestore"),
-	}
-}
-
-func createPopulatedImageStore(t *testing.T, path string) {
-	t.Helper()
-	imagesDir := filepath.Join(path, "overlay-images")
-	layersDir := filepath.Join(path, "overlay-layers")
-	if err := os.MkdirAll(imagesDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(layersDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(imagesDir, "images.json"), []byte("[]\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(layersDir, "layers.json"), []byte("{}\n"), 0o644); err != nil {
-		t.Fatal(err)
 	}
 }
 
@@ -184,8 +165,6 @@ func TestProvisionGeneratesValidatedConfig(t *testing.T) {
 	for _, want := range []string{
 		`driver = "overlay"`,
 		`skip_mount_home = "true"`,
-		`force_mask = "shared"`,
-		`mount_program = "/snap/distrobox/current/usr/bin/fuse-overlayfs"`,
 		`runroot = "` + env.RunRoot() + `"`,
 		`graphroot = "` + env.GraphRoot() + `"`,
 	} {
@@ -193,8 +172,10 @@ func TestProvisionGeneratesValidatedConfig(t *testing.T) {
 			t.Fatalf("storage.conf missing %q:\n%s", want, ss)
 		}
 	}
-	if strings.Contains(ss, "additionalimagestores") {
-		t.Fatalf("storage.conf listed a missing image store:\n%s", ss)
+	for _, unwanted := range []string{"mount_program", "force_mask", "additionalimagestores", "fuse-overlayfs"} {
+		if strings.Contains(ss, unwanted) {
+			t.Fatalf("storage.conf unexpectedly contains %q:\n%s", unwanted, ss)
+		}
 	}
 	if !strings.HasPrefix(env.GraphRoot(), env.UserCommon) {
 		t.Fatalf("graphroot %q not under snap user common data", env.GraphRoot())
@@ -234,118 +215,6 @@ func TestProvisionGeneratesValidatedConfig(t *testing.T) {
 	}
 	if changed {
 		t.Fatal("expected second provision to be a no-op")
-	}
-}
-
-func TestStorageConfFuseOverlayfsPathAndConditionalImageStore(t *testing.T) {
-	env := testEnv(t, "distrobox")
-	conf := RenderStorageConf(env)
-	for _, want := range []string{
-		`driver = "overlay"`,
-		`mount_program = "/snap/distrobox/current/usr/bin/fuse-overlayfs"`,
-		`skip_mount_home = "true"`,
-		`force_mask = "shared"`,
-	} {
-		if !strings.Contains(conf, want) {
-			t.Fatalf("storage.conf missing %q:\n%s", want, conf)
-		}
-	}
-	if strings.Contains(conf, "additionalimagestores") {
-		t.Fatalf("missing store was included:\n%s", conf)
-	}
-
-	// Empty directory is not a populated store.
-	empty := env.ImageStore
-	if err := os.MkdirAll(empty, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	conf = RenderStorageConf(env)
-	if strings.Contains(conf, "additionalimagestores") {
-		t.Fatalf("empty store directory was included:\n%s", conf)
-	}
-
-	// A populated store adds additionalimagestores under [storage.options].
-	createPopulatedImageStore(t, env.ImageStore)
-	conf = RenderStorageConf(env)
-	for _, want := range []string{
-		"[storage.options]",
-		`additionalimagestores = ["` + env.ImageStore + `"]`,
-		`mount_program = "/snap/distrobox/current/usr/bin/fuse-overlayfs"`,
-	} {
-		if !strings.Contains(conf, want) {
-			t.Fatalf("storage.conf with store missing %q:\n%s", want, conf)
-		}
-	}
-	if strings.Index(conf, "[storage.options]") > strings.Index(conf, "[storage.options.overlay]") {
-		t.Fatalf("TOML table order wrong:\n%s", conf)
-	}
-
-	// Parallel instances use their own stable current symlink.
-	parallel := env
-	parallel.Instance = "distrobox_test"
-	if got, want := parallel.FuseOverlayfsPath(), "/snap/distrobox_test/current/usr/bin/fuse-overlayfs"; got != want {
-		t.Fatalf("parallel FuseOverlayfsPath = %q, want %q", got, want)
-	}
-}
-
-func TestProvisionRegeneratesWhenImageStoreAppearsAndDisappears(t *testing.T) {
-	env := testEnv(t, "distrobox")
-	if _, err := Provision(env); err != nil {
-		t.Fatal(err)
-	}
-	before, err := os.ReadFile(env.StorageConfPath())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(before), "additionalimagestores") {
-		t.Fatalf("unexpected store in initial config:\n%s", before)
-	}
-
-	createPopulatedImageStore(t, env.ImageStore)
-	changed, err := Provision(env)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !changed {
-		t.Fatal("expected provisioning change when image store appears")
-	}
-	withStore, err := os.ReadFile(env.StorageConfPath())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(withStore), `additionalimagestores = ["`+env.ImageStore+`"]`) {
-		t.Fatalf("image store not added:\n%s", withStore)
-	}
-	if changed, err = Provision(env); err != nil || changed {
-		t.Fatalf("expected no-op after store provisioning: changed=%v err=%v", changed, err)
-	}
-
-	if err := os.RemoveAll(env.ImageStore); err != nil {
-		t.Fatal(err)
-	}
-	changed, err = Provision(env)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !changed {
-		t.Fatal("expected provisioning change when image store disappears")
-	}
-	after, err := os.ReadFile(env.StorageConfPath())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(after), "additionalimagestores") {
-		t.Fatalf("image store not removed:\n%s", after)
-	}
-	// Stable fuse-overlayfs path and overlay options remain.
-	for _, want := range []string{
-		`mount_program = "/snap/distrobox/current/usr/bin/fuse-overlayfs"`,
-		`force_mask = "shared"`,
-		`skip_mount_home = "true"`,
-	} {
-		if !strings.Contains(string(after), want) {
-			t.Fatalf("storage.conf lost %q:\n%s", want, after)
-		}
 	}
 }
 
@@ -420,16 +289,19 @@ func TestProvisionRegeneratesOnRevisionChange(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, want := range []string{
-		`mount_program = "/snap/distrobox/current/usr/bin/fuse-overlayfs"`,
-		`force_mask = "shared"`,
+		`driver = "overlay"`,
 		`skip_mount_home = "true"`,
+		`runroot = "` + env.RunRoot() + `"`,
+		`graphroot = "` + env.GraphRoot() + `"`,
 	} {
 		if !strings.Contains(string(storage), want) {
 			t.Fatalf("storage.conf lost %q after revision change:\n%s", want, storage)
 		}
 	}
-	if strings.Contains(string(storage), oldRoot) {
-		t.Fatalf("storage.conf leaked revisioned path after revision change:\n%s", storage)
+	for _, unwanted := range []string{"mount_program", "force_mask", "additionalimagestores", "fuse-overlayfs"} {
+		if strings.Contains(string(storage), unwanted) {
+			t.Fatalf("storage.conf contains %q after revision change:\n%s", unwanted, storage)
+		}
 	}
 	// Patched libsubid path remains multiarch-first for the new revision.
 	if triplet := LibraryTriplet(); triplet != "" {
@@ -599,6 +471,41 @@ func TestBuildPodmanEnvSetsStagedLibraries(t *testing.T) {
 		if !strings.Contains(m["PATH"], want) {
 			t.Fatalf("PATH %q missing %q", m["PATH"], want)
 		}
+	}
+}
+
+func TestPodmanHomePointsAtSnapPolicyFile(t *testing.T) {
+	env := testEnv(t, "distrobox")
+	if _, err := Provision(env); err != nil {
+		t.Fatal(err)
+	}
+	base := []string{
+		"HOME=" + env.RealHome,
+		"PATH=/usr/bin:/bin",
+	}
+	pm := mapFromSlice(BuildPodmanEnv(base, env))
+	if pm["HOME"] != env.UserCommon {
+		t.Fatalf("podman HOME = %q, want snap user common %q", pm["HOME"], env.UserCommon)
+	}
+	policyPath := filepath.Join(pm["HOME"], ".config", "containers", "policy.json")
+	target, err := os.Readlink(policyPath)
+	if err != nil {
+		t.Fatalf("policy symlink %s: %v", policyPath, err)
+	}
+	if target != env.SignaturePolicyPath() {
+		t.Fatalf("policy symlink target = %q, want %q", target, env.SignaturePolicyPath())
+	}
+	if _, err := os.Stat(filepath.Join(env.RealHome, ".config", "containers", "policy.json")); !os.IsNotExist(err) {
+		t.Fatalf("real home policy path should not be created: %v", err)
+	}
+	// Distrobox itself keeps the real home for container bind/home semantics.
+	dm := mapFromSlice(BuildDistroboxEnv(base, env))
+	if dm["HOME"] != env.RealHome {
+		t.Fatalf("distrobox HOME = %q, want real home %q", dm["HOME"], env.RealHome)
+	}
+	tm := mapFromSlice(BuildToolboxdEnv(base, env))
+	if tm["HOME"] != env.RealHome {
+		t.Fatalf("toolboxd HOME = %q, want real home %q", tm["HOME"], env.RealHome)
 	}
 }
 
