@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/canonical/distrobox-snap/internal/snapenv"
 )
 
 // Target describes the resolved snap layout and AppArmor profile.
@@ -236,22 +238,9 @@ func BuildEnv(base []string, snapRoot string) []string {
 	}
 	delete(m, "LD_PRELOAD")
 	delete(m, "LD_AUDIT")
-	triplet := ""
-	// Keep this mapping in sync with internal/snapenv, without importing
-	// the broader config package into this small runtime helper.
-	// (The library path is derived from existing directories if unknown.)
-	for _, candidate := range []string{"x86_64-linux-gnu", "aarch64-linux-gnu"} {
-		if _, err := os.Stat(filepath.Join(snapRoot, "usr", "lib", candidate)); err == nil {
-			triplet = candidate
-			break
-		}
-	}
-	libs := []string{}
-	if triplet != "" {
-		libs = append(libs, filepath.Join(snapRoot, "usr", "lib", triplet))
-	}
-	libs = append(libs, filepath.Join(snapRoot, "usr", "lib"), filepath.Join(snapRoot, "lib"))
-	m["LD_LIBRARY_PATH"] = strings.Join(libs, ":")
+	// Use the same staged library order as the podman wrapper so the
+	// snap's patched libsubid.so.5 is loaded first here too.
+	m["LD_LIBRARY_PATH"] = snapenv.SnapshotLibraryPath(snapRoot)
 
 	pathPrefix := strings.Join([]string{
 		filepath.Join(snapRoot, "usr", "sbin"),

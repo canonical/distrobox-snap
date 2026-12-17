@@ -48,6 +48,10 @@ desktop accounts run it.
   refresh-stable executable paths, offline icon generation, unreadable
   optional config files, and scrubbing snap paths/env vars from container
   environments.
+- `snap/patches/resolve-subid-symlinks.patch` — shadow `commonio` patch
+  (same as core-base-desktop) allowing `/etc/subuid` and `/etc/subgid`
+  symlinks; applied to the archive shadow source by the
+  `patched-libsubid` part to build the snap's `libsubid.so.5.0.0`.
 
 ## Upstream Distrobox pin
 
@@ -80,6 +84,20 @@ excluded; the wrapper links `/var/lib/snapd/hostfs/usr/bin/newuidmap`
 and `newgidmap` (file-capped host helpers) into `$SNAP_USER_COMMON/bin`.
 Docs, manuals, completions, systemd units, `podman-testing`, `quadlet`,
 netavark's connection tester and the apt-pulled CNI plugins are pruned.
+
+The archive `libsubid5` opens `/etc/subuid` and `/etc/subgid` with
+`O_NOFOLLOW` and rejects Ubuntu Core's symlinks to the writable
+extrausers files (V2b saw Podman log "cannot read subids" and fall back
+to a single uid mapping). The `patched-libsubid` part therefore builds
+shadow from the core26 archive source with
+`snap/patches/resolve-subid-symlinks.patch` and installs only
+`usr/lib/<triplet>/libsubid.so.5.0.0` plus the `libsubid.so.5` soname
+symlink; the unpatched archive copy in `podman-stack` is removed, and
+`uidmap` binaries are never staged. Both `podman-wrapper` and
+`crun-wrapper` put `$SNAP/usr/lib/<triplet>` first in `LD_LIBRARY_PATH`
+(shared `snapenv.SnapshotLibraryPath`), so Podman, its re-exec/child
+processes, crun and helper binaries load the patched library from the
+snap rather than the base or archive copy.
 
 On revision change (stamp file under `$SNAP_USER_COMMON`) the distrobox
 wrapper writes:
@@ -167,9 +185,13 @@ env -u no_proxy -u NO_PROXY snapcraft pack
 ```
 
 The built snap lands in the repo root; inspect it with `unsquashfs -l`
-or `unsquashfs`. Runtime VM checks (rootless container creation under
-strict confinement, offline auto-create, interface connection and live
-user-manager filtering) remain V3 items.
+or `unsquashfs`. The `patched-libsubid` part enables `deb-src` in the
+build instance and builds shadow from the resolute archive source (no
+binaries are committed; if the archive updates and the patch no longer
+applies, the build fails). Runtime VM checks (rootless container
+creation under strict confinement, offline auto-create, interface
+connection, live user-manager filtering, and strict-snap Podman showing
+the full subuid mappings with the patched libsubid) remain V3 items.
 
 ## Components
 
@@ -363,7 +385,9 @@ generation, revision-change regeneration, per-app config isolation,
 `SNAP_*`/`LD_*`/`DBX_*`/`CONTAINERS_*` env scrubbing, stable
 `DISTROBOX_PATH` and helper-script paths, crun wrapper path/profile
 resolution (including parallel instances and `toolboxd`), OCI config
-profile injection, and staged library path setup. Backend tests cover
+profile injection, and staged library path order (the multiarch
+`usr/lib/<triplet>` directory, holding patched `libsubid.so.5`, comes
+first in both wrapper environments). Backend tests cover
 offline container auto-create, existing-container skip, missing-image
 refusal without pull, locked concurrent auto-create, failed-create lock
 release, and account-check blocking before any command. Userfilter tests
@@ -390,6 +414,10 @@ greeter/wizard names/homes, disabled shells and mismatched
   revision mounts/orphan behaviour).
 - Strict VM runtime checks of Distrobox v2 containers with the
   `rootless-container` snapd interface (C2 policy and seccomp delta).
+- V3 live verification that strict-snap Podman loads the patched
+  `libsubid.so.5` and reports/uses the full subordinate-ID mappings
+  (`0 1000 1` plus the `65536` range) for `podman info`, pause and
+  container creation.
 - Terminal integration (Ptyxis, OSC 777 emitted by the container shell
   environment).
 - Host desktop entry/icon visibility: the wrapper keeps XDG config/data

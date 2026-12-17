@@ -378,6 +378,28 @@ func TestBuildDistroboxEnvScrubsAndSetsStablePaths(t *testing.T) {
 	}
 }
 
+func TestSnapshotLibraryPathPutsPatchedLibsubidFirst(t *testing.T) {
+	root := "/snap/distrobox/x1"
+	triplet := LibraryTriplet()
+	if triplet == "" {
+		t.Skip("no multiarch triplet for this architecture")
+	}
+	parts := strings.Split(SnapshotLibraryPath(root), ":")
+	wantFirst := filepath.Join(root, "usr", "lib", triplet)
+	if len(parts) == 0 || parts[0] != wantFirst {
+		t.Fatalf("LD_LIBRARY_PATH order = %v, want first %q", parts, wantFirst)
+	}
+	// The patched multiarch libsubid must be found before the generic dirs
+	// and before any base/host system library directory.
+	for i, p := range parts {
+		if p == filepath.Join(root, "usr", "lib") || p == filepath.Join(root, "lib") {
+			if i < 1 {
+				t.Fatalf("generic dir %q before multiarch staged dir: %v", p, parts)
+			}
+		}
+	}
+}
+
 func TestBuildPodmanEnvSetsStagedLibraries(t *testing.T) {
 	env := testEnv(t, "distrobox")
 	base := []string{
@@ -392,6 +414,12 @@ func TestBuildPodmanEnvSetsStagedLibraries(t *testing.T) {
 	m := mapFromSlice(BuildPodmanEnv(base, env))
 	if m["LD_LIBRARY_PATH"] == "/bad" || !strings.Contains(m["LD_LIBRARY_PATH"], filepath.Join(env.SnapRoot, "usr", "lib")) {
 		t.Fatalf("LD_LIBRARY_PATH = %q", m["LD_LIBRARY_PATH"])
+	}
+	if triplet := LibraryTriplet(); triplet != "" {
+		wantFirst := filepath.Join(env.SnapRoot, "usr", "lib", triplet)
+		if !strings.HasPrefix(m["LD_LIBRARY_PATH"], wantFirst+":") {
+			t.Fatalf("LD_LIBRARY_PATH %q does not start with patched multiarch dir %q", m["LD_LIBRARY_PATH"], wantFirst)
+		}
 	}
 	if _, ok := m["LD_PRELOAD"]; ok {
 		t.Fatal("LD_PRELOAD was not scrubbed")

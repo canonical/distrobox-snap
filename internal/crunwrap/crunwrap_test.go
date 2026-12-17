@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/canonical/distrobox-snap/internal/snapenv"
 )
 
 func TestResolveTarget(t *testing.T) {
@@ -221,14 +223,16 @@ func mapOf(env []string) map[string]string {
 
 func TestBuildEnvSetsLibraryPath(t *testing.T) {
 	root := t.TempDir()
-	triplet := "x86_64-linux-gnu"
-	if err := os.MkdirAll(filepath.Join(root, "usr", "lib", triplet), 0o755); err != nil {
-		t.Fatal(err)
-	}
 	m := mapOf(BuildEnv([]string{"XDG_RUNTIME_DIR=/run/user/1000", "LD_PRELOAD=/bad"}, root))
-	if !strings.Contains(m["LD_LIBRARY_PATH"], filepath.Join(root, "usr", "lib", triplet)) ||
-		!strings.Contains(m["LD_LIBRARY_PATH"], filepath.Join(root, "usr", "lib")) {
-		t.Fatalf("LD_LIBRARY_PATH = %q", m["LD_LIBRARY_PATH"])
+	want := snapenv.SnapshotLibraryPath(root)
+	if m["LD_LIBRARY_PATH"] != want {
+		t.Fatalf("LD_LIBRARY_PATH = %q, want %q", m["LD_LIBRARY_PATH"], want)
+	}
+	if triplet := snapenv.LibraryTriplet(); triplet != "" {
+		wantFirst := filepath.Join(root, "usr", "lib", triplet)
+		if !strings.HasPrefix(m["LD_LIBRARY_PATH"], wantFirst+":") {
+			t.Fatalf("LD_LIBRARY_PATH %q does not start with patched multiarch dir %q", m["LD_LIBRARY_PATH"], wantFirst)
+		}
 	}
 	if _, ok := m["LD_PRELOAD"]; ok {
 		t.Fatal("LD_PRELOAD not scrubbed")

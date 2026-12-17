@@ -289,15 +289,23 @@ func Resolve(getenv func(string) string, executable string) (Env, error) {
 	return env, nil
 }
 
-// SnapshotLibraryPath returns the staged library search path for a snap root.
-func SnapshotLibraryPath(snapRoot string) string {
-	triplet := ""
+// LibraryTriplet returns the Debian multiarch triplet for the build arch.
+func LibraryTriplet() string {
 	switch runtime.GOARCH {
 	case "amd64":
-		triplet = "x86_64-linux-gnu"
+		return "x86_64-linux-gnu"
 	case "arm64":
-		triplet = "aarch64-linux-gnu"
+		return "aarch64-linux-gnu"
+	default:
+		return ""
 	}
+}
+
+// SnapshotLibraryPath returns the staged library search path for a snap
+// root.  The multiarch directory comes first so the snap's patched
+// libsubid.so.5 (and other staged libs) wins over base/archive copies.
+func SnapshotLibraryPath(snapRoot string) string {
+	triplet := LibraryTriplet()
 	parts := []string{}
 	if triplet != "" {
 		parts = append(parts,

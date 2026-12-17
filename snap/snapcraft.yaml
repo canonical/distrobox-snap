@@ -135,6 +135,67 @@ parts:
           "${CRAFT_PART_INSTALL}/share/icons/hicolor/${sz}x${sz}/apps/terminal-distrobox-icon.png"
       done
 
+  patched-libsubid:
+    # The archive libsubid5 opens /etc/subuid and /etc/subgid with
+    # O_NOFOLLOW, which rejects Ubuntu Core's symlinks to the writable
+    # extrausers files.  Build shadow from the core26 archive source with
+    # the same symlink-follow patch as core-base-desktop and stage only
+    # its shared library (never the uidmap binaries).  The archive source
+    # tracks resolute on purpose; if shadow updates and the patch no
+    # longer applies, the build fails loudly and the patch needs re-porting.
+    plugin: nil
+    source: snap/patches
+    build-packages:
+      - build-essential
+      - debhelper
+      - dpkg-dev
+      - fakeroot
+      - gcc
+      - libc6-dev
+      - patch
+    override-pull: |
+      craftctl default
+      # Enable deb-src so apt-get source/build-dep work in the build
+      # instance (resolute uses deb822 sources; handle classic too).
+      sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/*.sources || true
+      if [ -f /etc/apt/sources.list ] && ! grep -q '^deb-src' /etc/apt/sources.list; then
+          sed -n 's/^deb /deb-src /p' /etc/apt/sources.list >> /etc/apt/sources.list
+      fi
+      apt-get update
+    override-build: |
+      craftctl default
+      set -eu
+      cd "${CRAFT_PART_BUILD}"
+      apt-get source shadow
+      shadow_src="$(find . -maxdepth 1 -type d -name 'shadow-*' | head -1)"
+      if [ -z "$shadow_src" ]; then
+          echo "apt-get source shadow produced no source tree" >&2
+          exit 1
+      fi
+      apt-get build-dep -y "./${shadow_src}"
+      patch -d "$shadow_src" -p1 \
+          < "${CRAFT_PROJECT_DIR}/snap/patches/resolve-subid-symlinks.patch"
+      (cd "$shadow_src" && \
+          DEB_BUILD_OPTIONS=nocheck dpkg-buildpackage -d -b -us -uc \
+          -j"$(nproc)" -tc -P nodoc -a"$(dpkg --print-architecture)")
+      libdeb="$(find . -maxdepth 1 -name 'libsubid5_*.deb' | head -1)"
+      if [ -z "$libdeb" ]; then
+          echo "dpkg-buildpackage produced no libsubid5 package" >&2
+          exit 1
+      fi
+      workdir="$(mktemp -d)"
+      dpkg-deb -x "$libdeb" "$workdir"
+      triplet="$(dpkg-architecture -qDEB_HOST_MULTIARCH)"
+      if [ ! -f "${workdir}/usr/lib/${triplet}/libsubid.so.5.0.0" ]; then
+          echo "libsubid.so.5.0.0 missing from ${libdeb}" >&2
+          exit 1
+      fi
+      install -Dm644 "${workdir}/usr/lib/${triplet}/libsubid.so.5.0.0" \
+          "${CRAFT_PART_INSTALL}/usr/lib/${triplet}/libsubid.so.5.0.0"
+      ln -sf libsubid.so.5.0.0 \
+          "${CRAFT_PART_INSTALL}/usr/lib/${triplet}/libsubid.so.5"
+      rm -rf "$workdir"
+
   podman-stack:
     plugin: nil
     stage-packages:
@@ -160,6 +221,12 @@ parts:
       # Use crun only; drop a fallback runc binary if the resolver pulled it.
       rm -f "${CRAFT_PART_INSTALL}/usr/sbin/runc" \
             "${CRAFT_PART_INSTALL}/usr/bin/runc"
+      # libsubid comes from the patched-libsubid part, not the archive
+      # libsubid5 package pulled by podman; drop the unpatched copies so
+      # the patched library cannot be shadowed or collide at staging.
+      rm -f "${CRAFT_PART_INSTALL}"/usr/lib/*/libsubid.so.5 \
+            "${CRAFT_PART_INSTALL}"/usr/lib/*/libsubid.so.5.0.0 \
+            "${CRAFT_PART_INSTALL}"/usr/lib/libsubid.so.5*
       # Prune docs, manuals, completions, systemd units and unused large helpers.
       rm -rf "${CRAFT_PART_INSTALL}/usr/share/doc" \
              "${CRAFT_PART_INSTALL}/usr/share/man" \
