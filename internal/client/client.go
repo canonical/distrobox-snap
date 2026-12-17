@@ -114,6 +114,7 @@ func Run(ctx context.Context, cfg Config) (code int, err error) {
 			ws = got
 		}
 	}
+	ws = clampWinsize(ws)
 	start := protocol.StartRequest{
 		Rows:   ws.Rows,
 		Cols:   ws.Cols,
@@ -222,12 +223,7 @@ func Run(ctx context.Context, cfg Config) (code int, err error) {
 		if gerr != nil {
 			return
 		}
-		if got.Rows > protocol.MaxRows {
-			got.Rows = protocol.MaxRows
-		}
-		if got.Cols > protocol.MaxCols {
-			got.Cols = protocol.MaxCols
-		}
+		got = clampWinsize(got)
 		r := protocol.Resize{Rows: got.Rows, Cols: got.Cols, XPixel: got.XPixel, YPixel: got.YPixel}
 		_ = fc.WriteFrame(protocol.MsgResize, protocol.EncodeResize(r))
 	}
@@ -351,6 +347,19 @@ func Run(ctx context.Context, cfg Config) (code int, err error) {
 		return 255, errors.New("connection closed without exit status")
 	}
 	return exitStatus.ExitCodeValue(), nil
+}
+
+// clampWinsize bounds terminal dimensions to the same protocol limits used
+// for Resize, so initial Start geometry and later resizes are handled
+// consistently.
+func clampWinsize(ws pty.Winsize) pty.Winsize {
+	if ws.Rows > protocol.MaxRows {
+		ws.Rows = protocol.MaxRows
+	}
+	if ws.Cols > protocol.MaxCols {
+		ws.Cols = protocol.MaxCols
+	}
+	return ws
 }
 
 func protocolSignal(sig os.Signal) (uint8, bool) {

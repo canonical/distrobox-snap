@@ -48,7 +48,8 @@ toolboxd -socket "$XDG_RUNTIME_DIR/toolbox.sock" -container ubuntu
 
 Flags:
 
-- `-socket PATH` — socket path (default `$XDG_RUNTIME_DIR/toolbox.sock`).
+- `-socket PATH` — socket path (default `$XDG_RUNTIME_DIR/toolbox.sock`
+  for the daemon; see "Socket path discovery" for the client default).
   Its parent directory must be owned by the current user and not group or
   world writable, and the path must fit Unix socket limits (107 bytes).
 - `-container NAME` — fixed default container for all sessions (default
@@ -64,15 +65,42 @@ Flags:
 Run a terminal client against it:
 
 ```
-toolbox-shell -socket "$XDG_RUNTIME_DIR/toolbox.sock"
+toolbox-shell
 ```
 
-The client accepts no positional arguments. For local tests without Podman:
+Inside the slot snap the default resolves to the slot's daemon socket; from
+outside a snap use `-socket PATH` (or `$XDG_RUNTIME_DIR/toolbox.sock`). See
+"Socket path discovery" below. The client accepts no positional arguments.
+For local tests without Podman:
 
 ```
 toolboxd -socket "$SCRATCH/tb/toolbox.sock" -backend exec -backend-cmd "/bin/sh -i" &
 toolbox-shell -socket "$SCRATCH/tb/toolbox.sock"
 ```
+
+## Socket path discovery
+
+`toolbox-shell` resolves its default socket path in this order:
+
+1. An explicit `-socket PATH` flag always wins.
+2. If the executable path (from `os.Executable()` or `argv[0]`) matches
+   `/snap/<slot-instance>/<revision>/bin/toolbox-shell` or
+   `/snap/<slot-instance>/current/bin/toolbox-shell`, the default is
+   `/run/user/<uid>/snap.<slot-instance>/toolbox.sock`. `<revision>` is a
+   numeric store revision or `xN` local revision; `<slot-instance>` may be a
+   parallel-instance name such as `distrobox_foo`, which yields
+   `/run/user/<uid>/snap.distrobox_foo/toolbox.sock`. Only `bin/toolbox-shell`
+   under the slot root matches; paths containing `.` or `..` components are
+   rejected.
+3. Otherwise `$XDG_RUNTIME_DIR/toolbox.sock` is used when set.
+
+The slot path is derived from the executable/argv path, not from slot-only
+environment variables such as `$SNAP` or `$SNAP_NAME`. This is required
+because a strict client snap's `$XDG_RUNTIME_DIR` is its own private
+`/run/user/<uid>/snap.<client>` directory, whereas the daemon (in the slot
+snap) listens under `/run/user/<uid>/snap.<slot-instance>/toolbox.sock`. The
+daemon itself defaults to its own `$XDG_RUNTIME_DIR/toolbox.sock`, which is the
+slot snap's private runtime directory when started as a snap user service.
 
 ## Security properties
 
@@ -94,7 +122,9 @@ toolbox-shell -socket "$SCRATCH/tb/toolbox.sock"
 - Bounds on frame size, data chunks, environment entries, terminal size,
   error text, container names, session count and per-frame client write
   timeout (default 5s); a non-reading client is dropped and its session
-  terminated.
+  terminated. The client clamps both initial `Start` geometry and later
+  `Resize` geometry to the same row/column limits; the server rejects
+  out-of-range geometry in either message.
 - Malformed, truncated, oversized, unknown or unexpected messages get
   `Error(protocol)` when the stream write side is open and terminate only that
   session; clean EOF is treated as disconnect. The daemon stays available.
@@ -107,10 +137,11 @@ toolbox-shell -socket "$SCRATCH/tb/toolbox.sock"
 - Client restores the local terminal termios on normal exit, error, fatal
   signal, or connection loss, and ignores `SIGPIPE` so a closed stdout cannot
   kill it while the terminal is raw. Fatal signals restore the terminal and
-  exit immediately even if stdout is stalled; the stdin pump is cancelable and
-  waited for before `Run` returns. External `SIGTSTP` is ignored (no
-  SIGTSTP/SIGCONT forwarding); Ctrl-Z bytes still reach the PTY line
-  discipline.
+  exit immediately even if stdout is stalled; the stdin pump is cancelable
+  (using `ppoll` on the raw descriptor, so high-numbered stdin fds work
+  without the `select(2)` `FD_SETSIZE` limit) and waited for before `Run`
+  returns. External `SIGTSTP` is ignored (no SIGTSTP/SIGCONT forwarding);
+  Ctrl-Z bytes still reach the PTY line discipline.
 
 ## Tests
 
@@ -127,17 +158,19 @@ go test ./...
 
 Coverage includes protocol codecs and malformed/truncated frames, handshake
 and version rejection, spawn/exit status, environment allowlist, 32-entry
-cap and `SNAP*`/`LD_*` scrubbing, initial winsize and resize/SIGWINCH
-delivery, EOF/half-close (partial-line two-VEOF, VEOF disabled) and
-non-canonical handling, signal forwarding, TSTP no-wedge behavior, concurrent
-sessions, session limit, peer UID rejection (real `SO_PEERCRED` and
-injectable hook), socket mode, parent directory validation, live/stale/
-non-socket path handling, daemon shutdown/reconnect, shutdown CPU spin
-regression, drain-timeout master cleanup with a background PTY-holder,
-background-process escalation stop, non-reading client write timeout,
-post-Started protocol errors vs clean EOF, client raw-mode restoration on
-exit/error/disconnect/signal, stalled-stdout SIGTERM, cancelable stdin pump,
-local `SIGWINCH` translation, and trailing output/exit-code propagation.
+cap and `SNAP*`/`LD_*` scrubbing, initial winsize clamping and resize/SIGWINCH
+delivery, snap slot socket-path derivation (revisions, `current`, parallel
+instances, argv fallback, explicit `-socket` override), EOF/half-close
+(partial-line two-VEOF, VEOF disabled) and non-canonical handling, signal
+forwarding, TSTP no-wedge behavior, concurrent sessions, session limit, peer
+UID rejection (real `SO_PEERCRED` and injectable hook), socket mode, parent
+directory validation, live/stale/non-socket path handling, daemon
+shutdown/reconnect, shutdown CPU spin regression, drain-timeout master
+cleanup with a background PTY-holder, background-process escalation stop,
+non-reading client write timeout, post-Started protocol errors vs clean EOF,
+client raw-mode restoration on exit/error/disconnect/signal, stalled-stdout
+SIGTERM, cancelable stdin pump including fds above `FD_SETSIZE`, local
+`SIGWINCH` translation, and trailing output/exit-code propagation.
 
 ## Not covered (P1b / snap integration)
 

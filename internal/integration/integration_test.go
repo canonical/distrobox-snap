@@ -194,6 +194,9 @@ func defaultClientEnv() []string {
 		"LC_ALL=C.UTF-8",
 		"SNAP_NAME=client-snap",
 		"LD_PRELOAD=/should-not-pass.so",
+		// Strict client snaps see their own private runtime dir; explicit
+		// -socket must win over this default.
+		"XDG_RUNTIME_DIR=/run/user/0/snap.client-runtime",
 	}
 }
 

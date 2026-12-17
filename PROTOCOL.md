@@ -9,8 +9,11 @@ signals.
 
 - Unix domain socket, `SOCK_STREAM`, created by `toolboxd` with mode `0600`
   from the start via a temporary umask (no chmod-by-path race) in a directory
-  that must be owned by the daemon user and not group/world writable
-  (default `$XDG_RUNTIME_DIR/toolbox.sock`).
+  that must be owned by the daemon user and not group/world writable. The
+  daemon defaults to `$XDG_RUNTIME_DIR/toolbox.sock`; `toolbox-shell`
+  resolves explicit `-socket`, else `/run/user/<uid>/snap.<slot-instance>/toolbox.sock`
+  when its executable/argv path is `/snap/<slot-instance>/{current,<revision>}/bin/toolbox-shell`,
+  else `$XDG_RUNTIME_DIR/toolbox.sock` (see README for the full contract).
 - On every accepted connection the server checks peer credentials with
   `SO_PEERCRED`. The peer UID must equal the daemon's configured allowed UID
   (the current user). Otherwise the server sends an `Error` frame with code
@@ -102,7 +105,10 @@ allowlisted variables (client values win for the same key).
   child is started.
 - `Resize` updates the PTY master with `TIOCSWINSZ`, so the kernel delivers
   `SIGWINCH` to the child's foreground process group.
-- Out-of-range sizes are rejected as a protocol error.
+- The client clamps `rows`/`cols` to these bounds before sending both `Start`
+  and `Resize` (preserving pixel dimensions). The server rejects out-of-range
+  geometry in either message (`bad_request` for `Start`, `protocol` for
+  `Resize`).
 
 ### Signals
 

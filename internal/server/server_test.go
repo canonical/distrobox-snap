@@ -355,7 +355,8 @@ func TestShutdownNoBusySpin(t *testing.T) {
 func TestDrainTimeoutMasterCleanup(t *testing.T) {
 	dir := shortDir(t)
 	bgFile := filepath.Join(dir, "bg.pid")
-	script := fmt.Sprintf("( trap '' HUP; exec sleep 5 ) &\necho $! > %s\necho READY\ncat", bgFile)
+	readyFile := filepath.Join(dir, "bg.ready")
+	script := fmt.Sprintf("( trap '' HUP; : > %s; exec sleep 5 ) &\necho $! > %s\nwhile [ ! -e %s ]; do sleep 0.01; done\necho READY\ncat", readyFile, bgFile, readyFile)
 	ts := startTestServer(t, server.Config{
 		Backend:        server.ExecBackend{Argv: []string{"/bin/sh", "-c", script}},
 		DrainTimeout:   150 * time.Millisecond,
@@ -645,12 +646,14 @@ func TestChildExitStopsEscalation(t *testing.T) {
 	dir := shortDir(t)
 	bgFile := filepath.Join(dir, "bg.pid")
 	shellFile := filepath.Join(dir, "shell.pid")
+	readyFile := filepath.Join(dir, "bg.ready")
 	script := fmt.Sprintf(`echo $$ > %s
-( trap '' HUP; exec sleep 5 ) &
+( trap '' HUP; : > %s; exec sleep 5 ) &
 echo $! > %s
 trap 'exit 0' HUP
+while [ ! -e %s ]; do sleep 0.01; done
 echo READY
-while :; do sleep 0.05; done`, shellFile, bgFile)
+while :; do sleep 0.05; done`, shellFile, readyFile, bgFile, readyFile)
 	ts := startTestServer(t, server.Config{
 		Backend:        server.ExecBackend{Argv: []string{"/bin/sh", "-c", script}},
 		TerminateGrace: 100 * time.Millisecond,

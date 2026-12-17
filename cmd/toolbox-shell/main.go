@@ -6,23 +6,25 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"path/filepath"
 
 	"github.com/canonical/distrobox-snap/internal/client"
+	"github.com/canonical/distrobox-snap/internal/socketpath"
 )
 
+func defaultSocketPathFor(execPath, argv0, xdgRuntimeDir string, uid int) string {
+	return socketpath.Resolve(execPath, argv0, xdgRuntimeDir, uid)
+}
+
 func defaultSocketPath() string {
-	if dir := os.Getenv("XDG_RUNTIME_DIR"); dir != "" {
-		return filepath.Join(dir, "toolbox.sock")
-	}
-	return ""
+	execPath, _ := os.Executable()
+	return defaultSocketPathFor(execPath, os.Args[0], os.Getenv("XDG_RUNTIME_DIR"), os.Getuid())
 }
 
 func main() {
-	socketPath := flag.String("socket", defaultSocketPath(), "Unix socket path (default $XDG_RUNTIME_DIR/toolbox.sock)")
+	socketPath := flag.String("socket", defaultSocketPath(), "Unix socket path (default: /run/user/<uid>/snap.<slot-instance>/toolbox.sock when run from /snap/<slot-instance>/{current,<revision>}/bin/toolbox-shell, else $XDG_RUNTIME_DIR/toolbox.sock)")
 	flag.Parse()
 	if *socketPath == "" {
-		fmt.Fprintln(os.Stderr, "toolbox-shell: no socket path and XDG_RUNTIME_DIR is unset")
+		fmt.Fprintln(os.Stderr, "toolbox-shell: no socket path: cannot derive snap slot socket and XDG_RUNTIME_DIR is unset")
 		os.Exit(2)
 	}
 	if flag.NArg() != 0 {
