@@ -1,8 +1,116 @@
-# distrobox-snap toolboxd / toolbox-shell (P1a PoC)
+# distrobox-snap (Distrobox v2 + rootless Podman snap)
 
-Standalone Go implementation of the cross-snap terminal bridge protocol and
-server-side PTY relay. It is a local code and test prototype: no snap
-packaging, snapd interfaces, Podman or VM work is included here.
+Snap packaging skeleton for the Ubuntu Core Desktop mutable CLI
+environment: rootless Podman with Distrobox v2, wrapped for strict snap
+confinement using the C1 configuration (native overlayfs, pasta,
+`cgroupfs`, host file-capped uidmap helpers, nested container AppArmor
+profile). It also carries the P1a `toolboxd`/`toolbox-shell` protocol
+implementation; the user daemon and the snapd interfaces (`rootless-container`,
+`toolbox`) are follow-up work.
+
+## Repository layout
+
+- `cmd/toolboxd`, `cmd/toolbox-shell` — P1a cross-snap terminal bridge
+  (static Go binaries; protocol in `PROTOCOL.md`).
+- `cmd/distrobox-wrapper` — scrubs `LD_*`/`SNAP_*`, writes config and
+  helper script copies under `$SNAP_USER_COMMON` on revision change, and
+  execs the upstream Distrobox v2 binary with stable paths.
+- `cmd/podman-wrapper` — installed as `$SNAP/bin/podman`; gives the staged
+  `podman`/helpers their staged library and configuration paths.
+- `cmd/crun-wrapper` — installed as `$SNAP/bin/crun-wrapper` with per-app
+  symlinks `crun-wrapper-<app>`; resolves
+  `snap.<instance>.<app>//container` from its own invocation path and
+  writes it into the OCI config before execing the staged `crun`.
+- `internal/snapenv` — snap path resolution, config rendering, env
+  scrubbing and revision-safe user provisioning.
+- `internal/crunwrap` — crun wrapper profile resolution and OCI config
+  rewriting.
+- `snap/snapcraft.yaml` — snapcraft recipe (`core26`, strict, amd64 +
+  arm64, `grade: devel` while the interfaces/daemon are missing).
+- `snap/patches/distrobox-v2-snap.patch` — minimal upstream patch for
+  refresh-stable executable paths, offline icon generation, unreadable
+  optional config files, and scrubbing snap paths/env vars from container
+  environments.
+
+## Upstream Distrobox pin
+
+Pinned to tag **`2.0.0-rc.5`**, commit
+`564aaf9af6ad042bb06e96360a67de6930fa200d` of
+`https://github.com/89luca89/distrobox.git`. Snapcraft fetches it via
+`source-tag`/`source-commit`; the patch lives in
+`snap/patches/distrobox-v2-snap.patch`.
+
+The patch makes these upstream v2 behaviors snap-safe:
+
+- `DISTROBOX_PATH` (set by the wrapper to `/snap/bin/<instance>`) is used
+  for generated desktop entries and the container-visible executable
+  path instead of revisioned `os.Executable()` paths.
+- `DBX_LOCAL_ICON_DIR` copies the shipped distro icons into the user icon
+  cache without network access; offline entry generation never tries to
+  download a logo.
+- Unreadable optional config files (`~/.distroboxrc`, denied by the
+  strict home interface) are treated as absent.
+- Snap-private `/snap/...` PATH entries and snap/LD/containers env vars
+  are not forwarded into containers.
+
+## Podman stack and confinement configuration
+
+`snap/snapcraft.yaml` stages `podman`, `conmon`, `crun`, `passt`,
+`catatonit`, `netavark`, `aardvark-dns`, `golang-github-containers-common`
+and `ca-certificates` from the core26 archive. `fuse-overlayfs` is not
+staged (native overlayfs works) and `uidmap` binaries are explicitly
+excluded; the wrapper links `/var/lib/snapd/hostfs/usr/bin/newuidmap`
+and `newgidmap` (file-capped host helpers) into `$SNAP_USER_COMMON/bin`.
+Docs, manuals, completions, systemd units, `podman-testing`, `quadlet`,
+netavark's connection tester and the apt-pulled CNI plugins are pruned.
+
+On revision change (stamp file under `$SNAP_USER_COMMON`) the distrobox
+wrapper writes:
+
+- `$SNAP_USER_COMMON/.config/containers/storage.conf` — overlay driver,
+  `skip_mount_home = "true"`, `runroot`/`graphroot` under
+  `$SNAP_USER_COMMON` so containers survive refreshes.
+- `$SNAP_USER_COMMON/.config/containers/apps/<app>/containers.conf` —
+  `keyring = false`, `runtime = "crun"` mapped to
+  `$SNAP/bin/crun-wrapper-<app>`, `default_rootless_network_cmd`/
+  `rootless_networking = "pasta"`, `lock_type = "file"`,
+  `cgroup_manager = "cgroupfs"`, staged helper/seccomp/policy paths.
+- Stable copies of `distrobox-init`, `distrobox-export` and
+  `distrobox-host-exec` under `$SNAP_USER_COMMON/distrobox-scripts`
+  (so container bind mounts stay valid across refreshes and helper
+  updates are picked up).
+
+The `distrobox` app plugs `home`, `network`, `network-bind` and `userns`.
+The future `rootless-container` plug (C1 policy) is not declared yet; it
+will be attached to the `distrobox` app and the future `toolboxd` app.
+Do not enable Podman's systemd cgroup manager: C1 showed D-Bus
+`StartTransientUnit` is a sandbox escape.
+
+## Build and tests
+
+Host tests (unit + protocol/PTY integration; no snapd or VM needed):
+
+```
+export GOCACHE="$SCRATCH/gocache"
+export TMPDIR="$SCRATCH/tb"
+mkdir -p "$TMPDIR"
+go test ./...
+```
+
+`go test ./...` covers the wrapper config generation, env scrubbing,
+revision-change path stability, crun AppArmor profile resolution and OCI
+config injection, alongside the existing P1a tests.
+
+Build the snap from this repo (LXD build; clean up afterward):
+
+```
+env -u no_proxy -u NO_PROXY snapcraft pack
+```
+
+The built snap lands in the repo root; inspect it with `unsquashfs -l`
+or `unsquashfs`. Runtime VM checks (rootless container creation under
+strict confinement with the future `rootless-container` interface) are
+deferred to R4/V3.
 
 ## Components
 
@@ -26,10 +134,10 @@ packaging, snapd interfaces, Podman or VM work is included here.
 - `internal/client` — terminal client implementation.
 - `PROTOCOL.md` — wire protocol specification.
 
-## Build
+## Build (binaries)
 
-Requires Go (standard library only, no external modules) and Linux for the
-PTY syscalls.
+Requires Go (standard library only for toolboxd/toolbox-shell and the
+wrappers, no external modules) and Linux for the PTY syscalls.
 
 ```
 CGO_ENABLED=0 go build -o bin/toolboxd ./cmd/toolboxd
@@ -105,7 +213,7 @@ slot snap's private runtime directory when started as a snap user service.
 ## Security properties
 
 - Socket created with mode `0600` from bind time using a temporary umask
-  (no chmod-by-path); parent directory ownership/mode is validated. A live
+  (no chmod-by-path); parent directory ownership/mode are validated. A live
   socket is probed and refused, never unlinked; only an owned stale socket
   is replaced after an identity re-check. Removal at shutdown checks socket
   identity.
@@ -172,10 +280,24 @@ client raw-mode restoration on exit/error/disconnect/signal, stalled-stdout
 SIGTERM, cancelable stdin pump including fds above `FD_SETSIZE`, local
 `SIGWINCH` translation, and trailing output/exit-code propagation.
 
-## Not covered (P1b / snap integration)
+Wrapper coverage additionally includes containers/storage config
+generation, revision-change regeneration, per-app config isolation,
+`SNAP_*`/`LD_*` env scrubbing, stable `DISTROBOX_PATH` and helper-script
+paths, crun wrapper path/profile resolution (including parallel instances
+and future `toolboxd`), OCI config profile injection, and staged library
+path setup.
 
-- Strict snap confinement behavior for `/dev/pts` (private devpts per
-  snap), `userns`/`toolbox` interface rules and socket path exposure across
-  snaps.
-- Running real `distrobox`/Podman and container auto-creation.
-- Terminal integration (Ptyxis, OSC 777) and snap packaging/systemd unit.
+## Not covered (R4 / V3)
+
+- Strict VM runtime checks of Distrobox v2 containers with the future
+  `rootless-container` snapd interface (C1 policy and seccomp delta).
+- `toolboxd` user service, auto-creation of the default container and
+  terminal integration (Ptyxis, OSC 777).
+- Host desktop entry/icon visibility: the wrapper keeps XDG config/data
+  under `$SNAP_USER_COMMON` because the strict home interface denies
+  top-level hidden home directories; exporting entries/icons to the host
+  desktop needs future interface work.
+- Preseeded read-only image store, hostfs uidmap symlink provisioning and
+  `rootless-container` plug wiring.
+- `arm64` package availability and VM verification (recipe declares arm64
+  with the same stage-packages).

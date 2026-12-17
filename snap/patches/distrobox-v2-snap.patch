@@ -1,0 +1,198 @@
+diff --git a/internal/cli/generate-entry.go b/internal/cli/generate-entry.go
+index 23e8f2a..043b73b 100644
+--- a/internal/cli/generate-entry.go
++++ b/internal/cli/generate-entry.go
+@@ -23,7 +23,6 @@ import (
+ 	"context"
+ 	"errors"
+ 	"fmt"
+-	"os"
+ 
+ 	"github.com/urfave/cli/v3"
+ 
+@@ -63,7 +62,7 @@ func newGenerateEntryCommand(cfg *config.Values) *cli.Command {
+ 
+ func generateEntryAction(ctx context.Context, cmd *cli.Command, cfg *config.Values) error {
+ 	// The current executable is used as distrobox path
+-	distroboxPath, err := os.Executable()
++	distroboxPath, err := config.ExecutablePath()
+ 	if err != nil {
+ 		return fmt.Errorf("failed to get distrobox executable path: %w", err)
+ 	}
+diff --git a/pkg/commands/generate_entry.go b/pkg/commands/generate_entry.go
+index f62bf7c..99934ee 100644
+--- a/pkg/commands/generate_entry.go
++++ b/pkg/commands/generate_entry.go
+@@ -111,7 +111,7 @@ func (c *GenerateEntryCommand) Execute(
+ 	// Determine DistroboxPath
+ 	distroboxPath := opts.DistroboxPath
+ 	if distroboxPath == "" {
+-		p, err := os.Executable()
++		p, err := pkgconfig.ExecutablePath()
+ 		if err != nil {
+ 			return fmt.Errorf("cannot read distrobox path, %w", err)
+ 		}
+@@ -323,6 +323,22 @@ func (c *GenerateEntryCommand) resolveIcon(ctx context.Context, icon, distroHint
+ 		return localPath
+ 	}
+ 
++	// A packaged environment (DBX_LOCAL_ICON_DIR) ships the icons locally and
++	// must generate entries without any network access.
++	if localIconDir := os.Getenv("DBX_LOCAL_ICON_DIR"); localIconDir != "" {
++		data, err := os.ReadFile(filepath.Join(localIconDir, path.Base(url)))
++		if err != nil || len(data) == 0 {
++			return fallbackIconName
++		}
++		if err := os.MkdirAll(filepath.Dir(localPath), 0o750); err != nil {
++			return fallbackIconName
++		}
++		if err := os.WriteFile(localPath, data, 0o644); err != nil {
++			return fallbackIconName
++		}
++		return localPath
++	}
++
+ 	if err := c.fetchIcon(ctx, url, localPath); err != nil {
+ 		return fallbackIconName
+ 	}
+diff --git a/pkg/config/config.go b/pkg/config/config.go
+index 104a06d..27a7c46 100644
+--- a/pkg/config/config.go
++++ b/pkg/config/config.go
+@@ -20,6 +20,7 @@
+ package config
+ 
+ import (
++	"errors"
+ 	"fmt"
+ 	"maps"
+ 	"os"
+@@ -187,9 +188,16 @@ func mergeConfigMaps(configMaps ...map[string]string) map[string]string {
+ }
+ 
+ func readConfigFile(filePath string) (map[string]string, error) {
++	// Confined snaps may deny access to top-level hidden files such as
++	// ~/.distroboxrc with EACCES. Treat an unreadable optional config like a
++	// missing one, matching the reference shell's `[ -r ... ]` guard.
++	if _, statErr := os.Stat(filePath); statErr != nil &&
++		(os.IsNotExist(statErr) || os.IsPermission(statErr)) {
++		return make(map[string]string), nil
++	}
+ 	cfg, err := ini.Load(filePath)
+ 	if err != nil {
+-		if os.IsNotExist(err) {
++		if os.IsNotExist(err) || os.IsPermission(err) || errors.Is(err, os.ErrPermission) {
+ 			return make(map[string]string), nil
+ 		}
+ 		return nil, fmt.Errorf("failed to load config file %q: %w", filePath, err)
+@@ -267,6 +275,17 @@ func readEnv() map[string]string {
+ 	return envConfig
+ }
+ 
++// ExecutablePath returns the path of the running distrobox executable.
++// A packaged environment can set DISTROBOX_PATH to a refresh-stable path
++// (for example /snap/bin/distrobox) so generated desktop entries and the
++// container-visible path survive snap upgrades.
++func ExecutablePath() (string, error) {
++	if path := os.Getenv("DISTROBOX_PATH"); path != "" {
++		return path, nil
++	}
++	return os.Executable()
++}
++
+ // resolveScriptsDir returns the directory path where the helper scripts should
+ // be stored.
+ func resolveScriptsDir() string {
+diff --git a/pkg/containermanager/containermanager.go b/pkg/containermanager/containermanager.go
+index f26be79..c698d4f 100644
+--- a/pkg/containermanager/containermanager.go
++++ b/pkg/containermanager/containermanager.go
+@@ -279,8 +279,17 @@ func BuildContainerPath(cleanPath bool, hostPath string, containerPath string) s
+ 		return strings.Join(standardPaths, ":")
+ 	}
+ 
+-	// Add standard paths not in host PATH
+-	hostSegments := strings.Split(hostPath, ":")
++	// Add standard paths not in host PATH. Snap-private paths must not leak
++	// into the container's PATH.
++	rawSegments := strings.Split(hostPath, ":")
++	hostSegments := make([]string, 0, len(rawSegments))
++	for _, segment := range rawSegments {
++		if segment == "/snap" || strings.HasPrefix(segment, "/snap/") {
++			continue
++		}
++		hostSegments = append(hostSegments, segment)
++	}
++	hostPath = strings.Join(hostSegments, ":")
+ 	var additionalPaths []string
+ 	for _, sp := range standardPaths {
+ 		if !slices.Contains(hostSegments, sp) {
+@@ -350,7 +359,15 @@ func FilterEnvVars() []string {
+ 	// Excluded prefixes
+ 	excludedPrefixes := []string{
+ 		"CONTAINER_ID",
++		"CONTAINERS_",
++		"DBX_CONTAINER_MANAGER",
++		"DBX_LOCAL_ICON_DIR",
++		"DBX_SCRIPTS_DIR",
++		"DISTROBOX_",
+ 		"FPATH",
++		"LD_",
++		"SNAP",
++		"SNAP_",
+ 		"HOST",
+ 		"HOSTNAME",
+ 		"HOME",
+@@ -358,6 +375,10 @@ func FilterEnvVars() []string {
+ 		"PROFILEREAD",
+ 		"PWD", // host PWD is replaced by --env=PWD=<workdir>
+ 		"SHELL",
++		"XDG_CACHE_HOME",
++		"XDG_CONFIG_HOME",
++		"XDG_DATA_HOME",
++		"XDG_STATE_HOME",
+ 		"XDG_SEAT",
+ 		"XDG_VTNR",
+ 		"_", // Variables starting with underscore
+diff --git a/pkg/containermanager/providers/docker.go b/pkg/containermanager/providers/docker.go
+index f86fd23..488a165 100644
+--- a/pkg/containermanager/providers/docker.go
++++ b/pkg/containermanager/providers/docker.go
+@@ -35,6 +35,7 @@ import (
+ 
+ 	insidedistrobox "github.com/89luca89/distrobox/internal/inside-distrobox"
+ 	"github.com/89luca89/distrobox/internal/userenv"
++	"github.com/89luca89/distrobox/pkg/config"
+ 	"github.com/89luca89/distrobox/pkg/containermanager"
+ 	"github.com/89luca89/distrobox/pkg/ui"
+ )
+@@ -863,7 +864,7 @@ func (d *Docker) generateEnterCommand(
+ 	cmd = append(cmd, fmt.Sprintf("--workdir=%s", workdir))
+ 	cmd = append(cmd, fmt.Sprintf("--env=PWD=%s", workdir))
+ 
+-	executablePath, err := os.Executable()
++	executablePath, err := config.ExecutablePath()
+ 	if err != nil {
+ 		return nil, nil, fmt.Errorf("error getting the executable path: %w", err)
+ 	}
+diff --git a/pkg/containermanager/providers/podman.go b/pkg/containermanager/providers/podman.go
+index fc90148..17054c6 100644
+--- a/pkg/containermanager/providers/podman.go
++++ b/pkg/containermanager/providers/podman.go
+@@ -35,6 +35,7 @@ import (
+ 
+ 	insidedistrobox "github.com/89luca89/distrobox/internal/inside-distrobox"
+ 	"github.com/89luca89/distrobox/internal/userenv"
++	"github.com/89luca89/distrobox/pkg/config"
+ 	"github.com/89luca89/distrobox/pkg/containermanager"
+ 	"github.com/89luca89/distrobox/pkg/ui"
+ )
+@@ -937,7 +938,7 @@ func (p *Podman) generateEnterCommand(
+ 	cmd = append(cmd, fmt.Sprintf("--workdir=%s", workdir))
+ 	cmd = append(cmd, fmt.Sprintf("--env=PWD=%s", workdir))
+ 
+-	executablePath, err := os.Executable()
++	executablePath, err := config.ExecutablePath()
+ 	if err != nil {
+ 		return nil, nil, fmt.Errorf("error getting the executable path: %w", err)
+ 	}

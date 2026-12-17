@@ -1,0 +1,614 @@
+// Package snapenv resolves the snap runtime layout and prepares the
+// writable user-side configuration used by the distrobox snap wrappers.
+package snapenv
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+const (
+	// AppEnvVar carries the snap app name (for example "distrobox" or
+	// "toolboxd") across the env-scrubbed distrobox wrapper boundary so
+	// podman can select the matching crun AppArmor wrapper configuration.
+	AppEnvVar = "DISTROBOX_SNAP_APP"
+
+	provisionSchema = "1"
+)
+
+// Env describes the snap runtime paths for one user.
+type Env struct {
+	SnapName   string
+	Instance   string
+	Revision   string
+	SnapRoot   string
+	UserCommon string
+	UserData   string
+	RealHome   string
+	RuntimeDir string
+	App        string
+}
+
+// ConfigDir is the shared containers configuration directory.
+func (e Env) ConfigDir() string {
+	return filepath.Join(e.UserCommon, ".config", "containers")
+}
+
+// AppConfigDir is the per-app containers configuration directory. The
+// runtime path differs per app because the crun AppArmor child profile is
+// nested in the invoking app's profile.
+func (e Env) AppConfigDir() string {
+	return filepath.Join(e.ConfigDir(), "apps", e.App)
+}
+
+func (e Env) ContainersConfPath() string {
+	return filepath.Join(e.AppConfigDir(), "containers.conf")
+}
+
+func (e Env) StorageConfPath() string {
+	return filepath.Join(e.ConfigDir(), "storage.conf")
+}
+
+func (e Env) ScriptsDir() string {
+	return filepath.Join(e.UserCommon, "distrobox-scripts")
+}
+
+func (e Env) BinDir() string {
+	return filepath.Join(e.UserCommon, "bin")
+}
+
+func (e Env) IconsDir() string {
+	return filepath.Join(e.SnapRoot, "share", "distrobox", "icons")
+}
+
+func (e Env) GraphRoot() string {
+	return filepath.Join(e.UserCommon, ".local", "share", "containers", "storage")
+}
+
+func (e Env) RunRoot() string {
+	return filepath.Join(e.UserCommon, "runroot")
+}
+
+func (e Env) DistroboxPath() string {
+	return "/snap/bin/" + e.Instance
+}
+
+func (e Env) CrunWrapperPath() string {
+	return filepath.Join(e.SnapRoot, "bin", "crun-wrapper-"+e.App)
+}
+
+func (e Env) RealPodmanPath() string {
+	return filepath.Join(e.SnapRoot, "usr", "bin", "podman")
+}
+
+func (e Env) RealCrunPath() string {
+	return filepath.Join(e.SnapRoot, "usr", "bin", "crun")
+}
+
+func (e Env) DistroboxBinaryPath() string {
+	return filepath.Join(e.SnapRoot, "bin", "distrobox")
+}
+
+func (e Env) SeccompProfilePath() string {
+	return filepath.Join(e.SnapRoot, "usr", "share", "containers", "seccomp.json")
+}
+
+func (e Env) SignaturePolicyPath() string {
+	return filepath.Join(e.SnapRoot, "etc", "containers", "policy.json")
+}
+
+func (e Env) RegistriesConfPath() string {
+	return filepath.Join(e.SnapRoot, "etc", "containers", "registries.conf")
+}
+
+func validComponent(name string) bool {
+	if name == "" || name == "." || name == ".." {
+		return false
+	}
+	for i, r := range name {
+		ok := (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_'
+		if i == 0 && !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9')) {
+			return false
+		}
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func validRevision(rev string) bool {
+	if rev == "" || rev == "." || rev == ".." {
+		return false
+	}
+	for _, r := range rev {
+		ok := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') ||
+			(r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func validApp(app string) bool {
+	if app == "" {
+		return false
+	}
+	for i, r := range app {
+		ok := (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-'
+		if i == 0 && !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9')) {
+			return false
+		}
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// Validate checks that the environment is complete and safe to embed in
+// generated configuration files.
+func (e Env) Validate() error {
+	if !validComponent(e.Instance) {
+		return fmt.Errorf("invalid snap instance name %q", e.Instance)
+	}
+	if !validRevision(e.Revision) {
+		return fmt.Errorf("invalid snap revision %q", e.Revision)
+	}
+	if !validComponent(e.SnapName) {
+		return fmt.Errorf("invalid snap name %q", e.SnapName)
+	}
+	if !validApp(e.App) {
+		return fmt.Errorf("invalid snap app name %q", e.App)
+	}
+	paths := map[string]string{
+		"SnapRoot":   e.SnapRoot,
+		"UserCommon": e.UserCommon,
+		"RealHome":   e.RealHome,
+	}
+	for name, value := range paths {
+		if value == "" || !filepath.IsAbs(value) || strings.ContainsAny(value, "\r\n") {
+			return fmt.Errorf("invalid %s path %q", name, value)
+		}
+	}
+	if e.UserData != "" && (!filepath.IsAbs(e.UserData) || strings.ContainsAny(e.UserData, "\r\n")) {
+		return fmt.Errorf("invalid UserData path %q", e.UserData)
+	}
+	if e.RuntimeDir != "" && (!filepath.IsAbs(e.RuntimeDir) || strings.ContainsAny(e.RuntimeDir, "\r\n")) {
+		return fmt.Errorf("invalid RuntimeDir path %q", e.RuntimeDir)
+	}
+	return nil
+}
+
+// parseSnapRoot extracts /snap/<instance>/<rev> from a path.
+func parseSnapRoot(path string) (root, instance, revision string, ok bool) {
+	if path == "" || !strings.HasPrefix(path, "/") {
+		return "", "", "", false
+	}
+	clean := filepath.Clean(path)
+	parts := strings.Split(strings.TrimPrefix(clean, "/"), "/")
+	if len(parts) < 3 || parts[0] != "snap" {
+		return "", "", "", false
+	}
+	if !validComponent(parts[1]) || !validRevision(parts[2]) {
+		return "", "", "", false
+	}
+	return "/" + strings.Join(parts[:3], "/"), parts[1], parts[2], true
+}
+
+// Resolve derives the snap environment from environment variables and,
+// when snap variables are absent (for example after scrub or under
+// conmon), from the executable path.
+func Resolve(getenv func(string) string, executable string) (Env, error) {
+	root := ""
+	instance := ""
+	revision := ""
+
+	if snap := getenv("SNAP"); snap != "" {
+		if r, i, rev, ok := parseSnapRoot(snap); ok && r == filepath.Clean(snap) {
+			root, instance, revision = r, i, rev
+		}
+	}
+	if root == "" && executable != "" {
+		if r, i, rev, ok := parseSnapRoot(executable); ok {
+			root, instance, revision = r, i, rev
+		}
+	}
+	if root == "" {
+		return Env{}, fmt.Errorf("cannot resolve snap root from SNAP or executable %q", executable)
+	}
+
+	snapName := getenv("SNAP_NAME")
+	if snapName == "" {
+		if idx := strings.IndexByte(instance, '_'); idx > 0 {
+			snapName = instance[:idx]
+		} else {
+			snapName = instance
+		}
+	}
+
+	realHome := getenv("SNAP_REAL_HOME")
+	if realHome == "" {
+		realHome = getenv("HOME")
+	}
+	if realHome == "" {
+		return Env{}, fmt.Errorf("cannot resolve real home directory")
+	}
+
+	userCommon := getenv("SNAP_USER_COMMON")
+	if userCommon == "" {
+		userCommon = filepath.Join(realHome, "snap", instance, "common")
+	}
+	userData := getenv("SNAP_USER_DATA")
+	if userData == "" {
+		userData = filepath.Join(realHome, "snap", instance, revision)
+	}
+
+	app := getenv(AppEnvVar)
+	if app == "" {
+		app = getenv("SNAP_COMMAND_NAME")
+	}
+
+	env := Env{
+		SnapName:   snapName,
+		Instance:   instance,
+		Revision:   revision,
+		SnapRoot:   root,
+		UserCommon: userCommon,
+		UserData:   userData,
+		RealHome:   realHome,
+		RuntimeDir: getenv("XDG_RUNTIME_DIR"),
+		App:        app,
+	}
+	return env, nil
+}
+
+// SnapshotLibraryPath returns the staged library search path for a snap root.
+func SnapshotLibraryPath(snapRoot string) string {
+	triplet := ""
+	switch runtime.GOARCH {
+	case "amd64":
+		triplet = "x86_64-linux-gnu"
+	case "arm64":
+		triplet = "aarch64-linux-gnu"
+	}
+	parts := []string{}
+	if triplet != "" {
+		parts = append(parts,
+			filepath.Join(snapRoot, "usr", "lib", triplet),
+			filepath.Join(snapRoot, "lib", triplet),
+		)
+	}
+	parts = append(parts,
+		filepath.Join(snapRoot, "usr", "lib"),
+		filepath.Join(snapRoot, "lib"),
+	)
+	return strings.Join(parts, ":")
+}
+
+func RenderContainersConf(e Env) string {
+	helperDirs := []string{
+		filepath.Join(e.SnapRoot, "usr", "lib", "podman"),
+		filepath.Join(e.SnapRoot, "usr", "libexec", "podman"),
+		filepath.Join(e.SnapRoot, "usr", "bin"),
+	}
+	quotedHelpers := make([]string, 0, len(helperDirs))
+	for _, d := range helperDirs {
+		quotedHelpers = append(quotedHelpers, strconv.Quote(d))
+	}
+	return fmt.Sprintf(`# Generated by the distrobox snap wrapper; regenerated on refresh.
+[containers]
+keyring = false
+seccomp_profile = %s
+
+[engine]
+helper_binaries_dir = [%s]
+conmon_path = [%s]
+runtime = "crun"
+signature_policy = %s
+default_rootless_network_cmd = "pasta"
+rootless_networking = "pasta"
+lock_type = "file"
+cgroup_manager = "cgroupfs"
+
+[engine.runtimes]
+crun = [%s]
+`,
+		strconv.Quote(e.SeccompProfilePath()),
+		strings.Join(quotedHelpers, ", "),
+		strconv.Quote(filepath.Join(e.SnapRoot, "usr", "bin", "conmon")),
+		strconv.Quote(e.SignaturePolicyPath()),
+		strconv.Quote(e.CrunWrapperPath()),
+	)
+}
+
+func RenderStorageConf(e Env) string {
+	return fmt.Sprintf(`# Generated by the distrobox snap wrapper; regenerated on refresh.
+[storage]
+driver = "overlay"
+runroot = %s
+graphroot = %s
+
+[storage.options.overlay]
+skip_mount_home = "true"
+`,
+		strconv.Quote(e.RunRoot()),
+		strconv.Quote(e.GraphRoot()),
+	)
+}
+
+func envMap(env []string) map[string]string {
+	m := make(map[string]string, len(env))
+	for _, entry := range env {
+		if k, v, ok := strings.Cut(entry, "="); ok {
+			m[k] = v
+		}
+	}
+	return m
+}
+
+func envSlice(m map[string]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]string, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, k+"="+m[k])
+	}
+	return out
+}
+
+// scrubLoaderEnv removes loader injection and snap-specific variables.
+func scrubLoaderEnv(m map[string]string) {
+	for k := range m {
+		if k == "SNAP" || strings.HasPrefix(k, "SNAP_") || strings.HasPrefix(k, "LD_") {
+			delete(m, k)
+		}
+	}
+}
+
+// BuildDistroboxEnv constructs the environment for the upstream distrobox
+// binary: snap/loader variables are scrubbed, real HOME is restored, and
+// stable paths are provided for generated entries, helper scripts and
+// containers configuration.
+func BuildDistroboxEnv(base []string, e Env) []string {
+	m := envMap(base)
+	scrubLoaderEnv(m)
+
+	origPath := m["PATH"]
+	path := filepath.Join(e.BinDir()) + ":" + filepath.Join(e.SnapRoot, "bin")
+	if origPath != "" {
+		path += ":" + origPath
+	} else {
+		path += ":/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+	}
+
+	m["HOME"] = e.RealHome
+	m["PATH"] = path
+	m["DISTROBOX_PATH"] = e.DistroboxPath()
+	m["DBX_SCRIPTS_DIR"] = e.ScriptsDir()
+	m["DBX_LOCAL_ICON_DIR"] = e.IconsDir()
+	m["DBX_CONTAINER_MANAGER"] = "podman"
+	m[AppEnvVar] = e.App
+	m["XDG_CONFIG_HOME"] = filepath.Join(e.UserCommon, ".config")
+	m["XDG_DATA_HOME"] = filepath.Join(e.UserCommon, ".local", "share")
+	m["XDG_CACHE_HOME"] = filepath.Join(e.UserCommon, ".cache")
+	m["XDG_STATE_HOME"] = filepath.Join(e.UserCommon, ".local", "state")
+	m["CONTAINERS_CONF"] = e.ContainersConfPath()
+	m["CONTAINERS_STORAGE_CONF"] = e.StorageConfPath()
+	m["CONTAINERS_REGISTRIES_CONF"] = e.RegistriesConfPath()
+	return envSlice(m)
+}
+
+// BuildPodmanEnv constructs the environment for the staged podman binary,
+// giving it the staged shared libraries and helper paths without leaking
+// loader variables into user containers.
+func BuildPodmanEnv(base []string, e Env) []string {
+	m := envMap(base)
+	delete(m, "LD_PRELOAD")
+	delete(m, "LD_AUDIT")
+
+	prefix := strings.Join([]string{
+		e.BinDir(),
+		filepath.Join(e.SnapRoot, "bin"),
+		filepath.Join(e.SnapRoot, "usr", "sbin"),
+		filepath.Join(e.SnapRoot, "usr", "bin"),
+		filepath.Join(e.SnapRoot, "sbin"),
+		filepath.Join(e.SnapRoot, "usr", "libexec", "podman"),
+	}, ":")
+	if orig := m["PATH"]; orig != "" {
+		m["PATH"] = prefix + ":" + orig
+	} else {
+		m["PATH"] = prefix + ":/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+	}
+	m["LD_LIBRARY_PATH"] = SnapshotLibraryPath(e.SnapRoot)
+	m["HOME"] = e.RealHome
+	m[AppEnvVar] = e.App
+	m["CONTAINERS_CONF"] = e.ContainersConfPath()
+	m["CONTAINERS_STORAGE_CONF"] = e.StorageConfPath()
+	m["CONTAINERS_REGISTRIES_CONF"] = e.RegistriesConfPath()
+	return envSlice(m)
+}
+
+func writeFileIfChanged(path string, data []byte, mode os.FileMode) (bool, error) {
+	if existing, err := os.ReadFile(path); err == nil && bytes.Equal(existing, data) {
+		if info, statErr := os.Stat(path); statErr == nil && info.Mode().Perm() == mode.Perm() {
+			return false, nil
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return false, err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
+	if err != nil {
+		return false, err
+	}
+	tmpName := tmp.Name()
+	defer func() { _ = os.Remove(tmpName) }()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return false, err
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		_ = tmp.Close()
+		return false, err
+	}
+	if err := tmp.Close(); err != nil {
+		return false, err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func ensureSymlink(path, target string) (bool, error) {
+	if existing, err := os.Readlink(path); err == nil && existing == target {
+		return false, nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return false, err
+	}
+	_ = os.Remove(path)
+	if err := os.Symlink(target, path); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func stampMatches(path, want string) bool {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	return string(data) == want
+}
+
+var helperScripts = []string{"distrobox-init", "distrobox-export", "distrobox-host-exec"}
+
+// hostfsUidmapDir holds the host's file-capped newuidmap/newgidmap
+// binaries. Symlinks in the snap user dir expose them without setuid
+// copies inside the snap.
+const hostfsUidmapDir = "/var/lib/snapd/hostfs/usr/bin"
+
+func provisionScripts(e Env) (bool, error) {
+	changed := false
+	for _, name := range helperScripts {
+		src := filepath.Join(e.SnapRoot, "bin", name)
+		data, err := os.ReadFile(src)
+		if err != nil {
+			return false, fmt.Errorf("read helper script %s: %w", src, err)
+		}
+		dst := filepath.Join(e.ScriptsDir(), name)
+		didChange, err := writeFileIfChanged(dst, data, 0o755)
+		if err != nil {
+			return false, fmt.Errorf("write helper script %s: %w", dst, err)
+		}
+		if didChange {
+			changed = true
+		}
+	}
+	return changed, nil
+}
+
+// Provision creates the writable user-side configuration, helper script
+// copies and symlinks. It regenerates files when the snap revision or
+// root changes, and rewrites anything missing.
+func Provision(e Env) (bool, error) {
+	if err := e.Validate(); err != nil {
+		return false, err
+	}
+	changed := false
+	dirs := []string{
+		e.BinDir(),
+		e.ConfigDir(),
+		e.AppConfigDir(),
+		e.ScriptsDir(),
+		filepath.Join(e.UserCommon, ".cache"),
+		filepath.Join(e.UserCommon, ".local", "share"),
+		filepath.Join(e.UserCommon, ".local", "state"),
+		e.RunRoot(),
+		e.GraphRoot(),
+	}
+	for _, dir := range dirs {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return changed, fmt.Errorf("create %s: %w", dir, err)
+		}
+	}
+
+	sharedStamp := fmt.Sprintf("schema=%s\nrevision=%s\nroot=%s\n", provisionSchema, e.Revision, e.SnapRoot)
+	sharedStampPath := filepath.Join(e.UserCommon, ".snap-provision.stamp")
+	sharedOK := stampMatches(sharedStampPath, sharedStamp)
+	if sharedOK {
+		for _, path := range []string{
+			e.StorageConfPath(),
+			filepath.Join(e.ConfigDir(), "policy.json"),
+			filepath.Join(e.ConfigDir(), "registries.conf"),
+			filepath.Join(e.BinDir(), "newuidmap"),
+			filepath.Join(e.BinDir(), "newgidmap"),
+		} {
+			if _, err := os.Lstat(path); err != nil {
+				sharedOK = false
+			}
+		}
+		for _, name := range helperScripts {
+			if _, err := os.Stat(filepath.Join(e.ScriptsDir(), name)); err != nil {
+				sharedOK = false
+			}
+		}
+	}
+	if !sharedOK {
+		if _, err := writeFileIfChanged(e.StorageConfPath(), []byte(RenderStorageConf(e)), 0o644); err != nil {
+			return changed, err
+		}
+		if _, err := ensureSymlink(filepath.Join(e.ConfigDir(), "policy.json"), e.SignaturePolicyPath()); err != nil {
+			return changed, err
+		}
+		if _, err := ensureSymlink(filepath.Join(e.ConfigDir(), "registries.conf"), e.RegistriesConfPath()); err != nil {
+			return changed, err
+		}
+		for _, helper := range []string{"newuidmap", "newgidmap"} {
+			if _, err := ensureSymlink(
+				filepath.Join(e.BinDir(), helper),
+				filepath.Join(hostfsUidmapDir, helper),
+			); err != nil {
+				return changed, err
+			}
+		}
+		if _, err := provisionScripts(e); err != nil {
+			return changed, err
+		}
+		changed = true
+		if _, err := writeFileIfChanged(sharedStampPath, []byte(sharedStamp), 0o644); err != nil {
+			return changed, err
+		}
+	}
+
+	appStamp := sharedStamp + "app=" + e.App + "\n"
+	appStampPath := filepath.Join(e.AppConfigDir(), ".snap-provision.stamp")
+	appOK := stampMatches(appStampPath, appStamp)
+	if appOK {
+		if _, err := os.Stat(e.ContainersConfPath()); err != nil {
+			appOK = false
+		}
+	}
+	if !appOK {
+		if _, err := writeFileIfChanged(e.ContainersConfPath(), []byte(RenderContainersConf(e)), 0o644); err != nil {
+			return changed, err
+		}
+		if _, err := writeFileIfChanged(appStampPath, []byte(appStamp), 0o644); err != nil {
+			return changed, err
+		}
+		changed = true
+	}
+	return changed, nil
+}

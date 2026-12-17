@@ -1,0 +1,163 @@
+name: distrobox
+base: core26
+version: "2.0.0-rc.5"
+summary: Rootless Podman + Distrobox v2 mutable CLI environment
+description: |
+  Strictly confined rootless Podman stack and Distrobox v2 CLI for
+  Ubuntu Core Desktop. Containers run as the desktop user in
+  unprivileged user namespaces with native overlayfs and pasta
+  networking; no host-root daemon is used.
+
+  This is the initial packaging skeleton: the rootless-container snapd
+  interface and the toolboxd user daemon are not included yet, so the
+  snap is graded devel until those layers land and are verified in a VM.
+confinement: strict
+grade: devel
+
+platforms:
+  amd64:
+    build-on: [amd64]
+    build-for: [amd64]
+  arm64:
+    build-on: [arm64]
+    build-for: [arm64]
+
+apps:
+  distrobox:
+    command: bin/distrobox-wrapper
+    plugs:
+      # The container policy (mount/capability/seccomp/AppArmor child
+      # profile) will become a separate rootless-container plug attached
+      # to this app and to the future toolboxd app.  Existing plugs match
+      # the C1 spike baseline.
+      - home
+      - network
+      - network-bind
+      - userns
+  toolbox-shell:
+    command: bin/toolbox-shell
+
+parts:
+  toolbox-tools:
+    plugin: nil
+    source: .
+    build-packages:
+      - golang
+    override-build: |
+      set -eu
+      cd "${CRAFT_PART_SRC}"
+      export CGO_ENABLED=0
+      export GOCACHE="${CRAFT_PART_BUILD}/gocache"
+      export GOMODCACHE="${CRAFT_PART_BUILD}/gomodcache"
+      mkdir -p "${GOCACHE}" "${GOMODCACHE}"
+      build() {
+        go build -trimpath -ldflags="-s -w" -o "${CRAFT_PART_BUILD}/$1" "./cmd/$2"
+      }
+      build toolboxd toolboxd
+      build toolbox-shell toolbox-shell
+      build distrobox-wrapper distrobox-wrapper
+      build podman-wrapper podman-wrapper
+      build crun-wrapper crun-wrapper
+      install -Dm755 "${CRAFT_PART_BUILD}/toolboxd" "${CRAFT_PART_INSTALL}/bin/toolboxd"
+      install -Dm755 "${CRAFT_PART_BUILD}/toolbox-shell" "${CRAFT_PART_INSTALL}/bin/toolbox-shell"
+      install -Dm755 "${CRAFT_PART_BUILD}/distrobox-wrapper" "${CRAFT_PART_INSTALL}/bin/distrobox-wrapper"
+      install -Dm755 "${CRAFT_PART_BUILD}/podman-wrapper" "${CRAFT_PART_INSTALL}/bin/podman"
+      install -Dm755 "${CRAFT_PART_BUILD}/crun-wrapper" "${CRAFT_PART_INSTALL}/bin/crun-wrapper"
+      # One runtime wrapper path per app that can own containers: the
+      # crun wrapper resolves the nested AppArmor profile from its path
+      # because conmon scrubs the environment before executing it.
+      ln -sf crun-wrapper "${CRAFT_PART_INSTALL}/bin/crun-wrapper-distrobox"
+      ln -sf crun-wrapper "${CRAFT_PART_INSTALL}/bin/crun-wrapper-toolboxd"
+
+  distrobox:
+    plugin: nil
+    source: https://github.com/89luca89/distrobox.git
+    source-type: git
+    # Pinned upstream v2 release candidate tag 2.0.0-rc.5, commit
+    # 564aaf9af6ad042bb06e96360a67de6930fa200d.  Snapcraft accepts
+    # either source-tag or source-commit, not both; pin the commit and
+    # verify the tag in the build step below.
+    source-commit: 564aaf9af6ad042bb06e96360a67de6930fa200d
+    build-packages:
+      - golang
+      - patch
+    override-build: |
+      set -eu
+      cd "${CRAFT_PART_SRC}"
+      if [ -d .git ]; then
+        test "$(git rev-parse HEAD)" = "564aaf9af6ad042bb06e96360a67de6930fa200d"
+        test "$(git describe --tags --exact-match HEAD)" = "2.0.0-rc.5"
+      fi
+      patch -p1 < "${CRAFT_PROJECT_DIR}/snap/patches/distrobox-v2-snap.patch"
+      export CGO_ENABLED=0
+      export GOCACHE="${CRAFT_PART_BUILD}/gocache"
+      export GOMODCACHE="${CRAFT_PART_BUILD}/gomodcache"
+      mkdir -p "${GOCACHE}" "${GOMODCACHE}"
+      go build -trimpath \
+        -ldflags="-s -w -X github.com/89luca89/distrobox/pkg/version.Version=2.0.0-rc.5" \
+        -o "${CRAFT_PART_BUILD}/distrobox" ./cmd/distrobox
+      install -Dm755 "${CRAFT_PART_BUILD}/distrobox" "${CRAFT_PART_INSTALL}/bin/distrobox"
+      for script in distrobox-init distrobox-export distrobox-host-exec; do
+        install -Dm755 "internal/inside-distrobox/assets/${script}" \
+          "${CRAFT_PART_INSTALL}/bin/${script}"
+      done
+      install -Dm644 "${CRAFT_PROJECT_DIR}/snap/distrobox.conf" \
+        "${CRAFT_PART_INSTALL}/share/distrobox/distrobox.conf"
+      install -d "${CRAFT_PART_INSTALL}/share/distrobox/icons"
+      install -m644 docs/assets/png/distros/*.png \
+        "${CRAFT_PART_INSTALL}/share/distrobox/icons/"
+      install -d "${CRAFT_PART_INSTALL}/share/icons/hicolor/scalable/apps"
+      install -m644 icons/terminal-distrobox-icon.svg \
+        "${CRAFT_PART_INSTALL}/share/icons/hicolor/scalable/apps/"
+      for sz in 16 22 24 32 36 48 64 72 96 128 256; do
+        install -Dm644 "icons/hicolor/${sz}x${sz}/apps/terminal-distrobox-icon.png" \
+          "${CRAFT_PART_INSTALL}/share/icons/hicolor/${sz}x${sz}/apps/terminal-distrobox-icon.png"
+      done
+
+  podman-stack:
+    plugin: nil
+    stage-packages:
+      - podman
+      - conmon
+      - crun
+      - passt
+      - catatonit
+      - netavark
+      - aardvark-dns
+      - golang-github-containers-common
+      - ca-certificates
+    override-build: |
+      set -eu
+      craftctl default
+      # No uidmap binaries in the snap: rootless mapping uses the host
+      # file-capped helpers under /var/lib/snapd/hostfs/usr/bin via the
+      # snap user dir symlinks.
+      rm -f "${CRAFT_PART_INSTALL}/usr/bin/newuidmap" \
+            "${CRAFT_PART_INSTALL}/usr/bin/newgidmap" \
+            "${CRAFT_PART_INSTALL}/usr/sbin/newuidmap" \
+            "${CRAFT_PART_INSTALL}/usr/sbin/newgidmap"
+      # Use crun only; drop a fallback runc binary if the resolver pulled it.
+      rm -f "${CRAFT_PART_INSTALL}/usr/sbin/runc" \
+            "${CRAFT_PART_INSTALL}/usr/bin/runc"
+      # Prune docs, manuals, completions, systemd units and unused large helpers.
+      rm -rf "${CRAFT_PART_INSTALL}/usr/share/doc" \
+             "${CRAFT_PART_INSTALL}/usr/share/man" \
+             "${CRAFT_PART_INSTALL}/usr/share/info" \
+             "${CRAFT_PART_INSTALL}/usr/share/lintian" \
+             "${CRAFT_PART_INSTALL}/usr/share/bash-completion" \
+             "${CRAFT_PART_INSTALL}/usr/share/fish" \
+             "${CRAFT_PART_INSTALL}/usr/share/zsh" \
+             "${CRAFT_PART_INSTALL}/usr/lib/systemd" \
+             "${CRAFT_PART_INSTALL}/usr/lib/tmpfiles.d" \
+             "${CRAFT_PART_INSTALL}/etc/apparmor.d"
+      rm -f "${CRAFT_PART_INSTALL}/usr/libexec/podman/podman-testing" \
+            "${CRAFT_PART_INSTALL}/usr/libexec/podman/quadlet" \
+            "${CRAFT_PART_INSTALL}/usr/lib/podman/netavark-connection-tester" \
+            "${CRAFT_PART_INSTALL}/usr/bin/qrap"
+      # The network backend is netavark/aardvark-dns (+ pasta for rootless
+      # default); apt may pull containernetworking-plugins for the virtual
+      # container-network-stack dependency. Its CNI plugins are dead weight.
+      rm -rf "${CRAFT_PART_INSTALL}/usr/lib/cni" \
+             "${CRAFT_PART_INSTALL}/usr/share/cni" \
+             "${CRAFT_PART_INSTALL}/etc/cni"
+      rm -f "${CRAFT_PART_INSTALL}"/usr/lib/*/libcrun.a
