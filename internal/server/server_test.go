@@ -1024,6 +1024,30 @@ func TestEnvironmentFiltering(t *testing.T) {
 	}
 }
 
+func TestSlowBackendDoesNotExpireHandshakeDeadline(t *testing.T) {
+	slow := &slowBackend{delay: 200 * time.Millisecond}
+	ts := startTestServer(t, server.Config{
+		Backend:          slow,
+		HandshakeTimeout: 100 * time.Millisecond,
+	})
+	c := dialRaw(t, ts.path)
+	c.handshake(24, 80, nil)
+	c.waitOutput("READY", 2*time.Second)
+	st := c.waitExit(2 * time.Second)
+	if st.ExitCode != 0 {
+		t.Fatalf("exit = %+v", st)
+	}
+}
+
+type slowBackend struct {
+	delay time.Duration
+}
+
+func (b *slowBackend) Command(container string) (*exec.Cmd, error) {
+	time.Sleep(b.delay)
+	return exec.Command("/bin/sh", "-c", "echo READY; exit 0"), nil
+}
+
 func TestBuildChildEnvUnit(t *testing.T) {
 	base := []string{"PATH=/bin", "SNAP_NAME=x", "LD_PRELOAD=/x.so", "TERM=dumb", "bad-entry", "NUL=a\x00b"}
 	env, err := server.BuildChildEnv(base, []protocol.EnvVar{{Key: "TERM", Value: "vt100"}, {Key: "LC_ALL", Value: "C"}})

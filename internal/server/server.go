@@ -522,12 +522,24 @@ func (s *Server) handleConn(conn *net.UnixConn) {
 		return
 	}
 
+	// The Hello/Start handshake is complete. Clear the handshake deadline
+	// before running backend preparation/auto-create, which may take a while
+	// on the first session.
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		return
+	}
+
 	env, err := BuildChildEnv(s.cfg.BaseEnv, req.Env)
 	if err != nil {
 		_ = fc.WriteError(protocol.ErrCodeBadRequest, err.Error())
 		return
 	}
-	cmd, err := s.cfg.Backend.Command(s.cfg.Container)
+	var cmd *exec.Cmd
+	if eb, ok := s.cfg.Backend.(EnvBackend); ok {
+		cmd, err = eb.CommandWithEnv(s.cfg.Container, env)
+	} else {
+		cmd, err = s.cfg.Backend.Command(s.cfg.Container)
+	}
 	if err != nil {
 		_ = fc.WriteError(protocol.ErrCodeBackend, err.Error())
 		return
@@ -537,10 +549,6 @@ func (s *Server) handleConn(conn *net.UnixConn) {
 	if err != nil {
 		s.logger.Printf("spawn backend: %v", err)
 		_ = fc.WriteError(protocol.ErrCodeBackend, sprintfSafe("spawn backend: %v", err))
-		return
-	}
-	if err := conn.SetDeadline(time.Time{}); err != nil {
-		s.cleanupUnstarted(cmd, master)
 		return
 	}
 	if err := fc.WriteFrame(protocol.MsgStarted, protocol.EncodeStarted(s.cfg.Container)); err != nil {

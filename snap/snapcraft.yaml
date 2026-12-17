@@ -8,10 +8,10 @@ description: |
   unprivileged user namespaces with native overlayfs and pasta
   networking; no host-root daemon is used.
 
-  This is still a packaging skeleton: the rootless-container interface
-  is wired up for container runtime policy, while the toolboxd user
-  daemon and toolbox interface are not included yet, so the snap stays
-  graded devel until those layers land and are verified in a VM.
+  Includes the per-user toolboxd service and static toolbox-shell
+  client behind the toolbox interface. The snap stays graded devel
+  until real rootless container creation and the toolbox interface
+  are verified in a VM.
 confinement: strict
 grade: devel
 
@@ -31,14 +31,32 @@ apps:
       # runtime policy (mount/capability/seccomp and the nested
       # snap.<instance>.<app>//container AppArmor profile). home,
       # network and network-bind remain needed by Podman/Distrobox.
-      # Keep these plugs off toolbox-shell and attach rootless-container
-      # to the future toolboxd app separately when that daemon lands.
+      # Keep these plugs off toolbox-shell; toolboxd has its own.
+      - home
+      - network
+      - network-bind
+      - rootless-container
+  toolboxd:
+    command: bin/toolboxd
+    daemon: simple
+    daemon-scope: user
+    restart-condition: on-failure
+    # The app-level toolbox slot provides bind/listen/accept seccomp for
+    # toolboxd's Unix socket and makes snap.distrobox.toolboxd the slot
+    # label paired with the plugged terminal snap.
+    slots:
+      - toolbox
+    plugs:
       - home
       - network
       - network-bind
       - rootless-container
   toolbox-shell:
     command: bin/toolbox-shell
+
+slots:
+  toolbox:
+    interface: toolbox
 
 parts:
   toolbox-tools:

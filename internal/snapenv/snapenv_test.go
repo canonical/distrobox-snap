@@ -424,3 +424,84 @@ func TestRenderConfigQuotesPaths(t *testing.T) {
 		t.Fatalf("paths were not quoted/escaped:\n%s", conf)
 	}
 }
+
+func TestResolveAppFromSnapAppName(t *testing.T) {
+	vals := map[string]string{
+		"SNAP":           "/snap/distrobox/x1",
+		"SNAP_REAL_HOME": "/home/u",
+		"SNAP_APP_NAME":  "toolboxd",
+	}
+	env, err := Resolve(func(k string) string { return vals[k] }, "/snap/distrobox/x1/bin/toolboxd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if env.App != "toolboxd" {
+		t.Fatalf("App = %q, want toolboxd", env.App)
+	}
+}
+
+func TestWrapperPaths(t *testing.T) {
+	env := testEnv(t, "toolboxd")
+	if got, want := env.DistroboxWrapperPath(), filepath.Join(env.SnapRoot, "bin", "distrobox-wrapper"); got != want {
+		t.Fatalf("DistroboxWrapperPath = %q, want %q", got, want)
+	}
+	if got, want := env.PodmanWrapperPath(), filepath.Join(env.SnapRoot, "bin", "podman"); got != want {
+		t.Fatalf("PodmanWrapperPath = %q, want %q", got, want)
+	}
+}
+
+func TestBuildToolboxdEnvSanitizesOverrides(t *testing.T) {
+	env := testEnv(t, "toolboxd")
+	base := []string{
+		"HOME=" + env.UserData,
+		"PATH=/usr/bin:/bin",
+		"SNAP=/snap/distrobox/x1",
+		"SNAP_REAL_HOME=/home/u",
+		"LD_LIBRARY_PATH=/evil",
+		"LD_PRELOAD=/evil.so",
+		"DBX_CONTAINER_MANAGER=docker",
+		"DBX_CONTAINER_IMAGE=evil:latest",
+		"DBX_CONTAINER_ALWAYS_PULL=1",
+		"DBX_NON_INTERACTIVE=false",
+		"DBX_SCRIPTS_DIR=/evil/scripts",
+		"DBX_LOCAL_ICON_DIR=/evil/icons",
+		"CONTAINERS_CONF=/evil/containers.conf",
+		"CONTAINERS_STORAGE_CONF=/evil/storage.conf",
+		"TERM=xterm-256color",
+	}
+	m := mapFromSlice(BuildToolboxdEnv(base, env))
+	for _, gone := range []string{"SNAP", "SNAP_REAL_HOME", "LD_LIBRARY_PATH", "LD_PRELOAD", "DBX_CONTAINER_IMAGE", "DBX_CONTAINER_ALWAYS_PULL"} {
+		if _, ok := m[gone]; ok {
+			t.Fatalf("%s was not scrubbed: %q", gone, m[gone])
+		}
+	}
+	if m["HOME"] != env.RealHome {
+		t.Fatalf("HOME = %q, want %q", m["HOME"], env.RealHome)
+	}
+	if m["XDG_CONFIG_HOME"] != filepath.Join(env.UserCommon, ".config") {
+		t.Fatalf("XDG_CONFIG_HOME = %q", m["XDG_CONFIG_HOME"])
+	}
+	if m["CONTAINERS_CONF"] != env.ContainersConfPath() ||
+		m["CONTAINERS_STORAGE_CONF"] != env.StorageConfPath() ||
+		m["CONTAINERS_REGISTRIES_CONF"] != env.RegistriesConfPath() {
+		t.Fatalf("containers config env not fixed: %+v", m)
+	}
+	if m["DBX_CONTAINER_MANAGER"] != "podman" {
+		t.Fatalf("DBX_CONTAINER_MANAGER = %q", m["DBX_CONTAINER_MANAGER"])
+	}
+	if m["DBX_NON_INTERACTIVE"] != "1" {
+		t.Fatalf("DBX_NON_INTERACTIVE = %q", m["DBX_NON_INTERACTIVE"])
+	}
+	if m["DBX_SCRIPTS_DIR"] != env.ScriptsDir() || m["DBX_LOCAL_ICON_DIR"] != env.IconsDir() {
+		t.Fatalf("DBX paths = %q %q", m["DBX_SCRIPTS_DIR"], m["DBX_LOCAL_ICON_DIR"])
+	}
+	if m[AppEnvVar] != "toolboxd" {
+		t.Fatalf("%s = %q", AppEnvVar, m[AppEnvVar])
+	}
+	if !strings.HasPrefix(m["PATH"], env.BinDir()+":"+filepath.Join(env.SnapRoot, "bin")+":") {
+		t.Fatalf("PATH = %q", m["PATH"])
+	}
+	if m["TERM"] != "xterm-256color" {
+		t.Fatalf("TERM = %q", m["TERM"])
+	}
+}

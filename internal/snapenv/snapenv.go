@@ -95,6 +95,20 @@ func (e Env) DistroboxBinaryPath() string {
 	return filepath.Join(e.SnapRoot, "bin", "distrobox")
 }
 
+// DistroboxWrapperPath is the snap's distrobox wrapper binary. Running it
+// through this path (rather than the bare upstream binary on PATH) ensures
+// the wrapper provisions configuration and constructs the scrubbed
+// Distrobox/Podman environment.
+func (e Env) DistroboxWrapperPath() string {
+	return filepath.Join(e.SnapRoot, "bin", "distrobox-wrapper")
+}
+
+// PodmanWrapperPath is the snap's podman wrapper binary, installed as
+// $SNAP/bin/podman for the CLI app and direct helper checks.
+func (e Env) PodmanWrapperPath() string {
+	return filepath.Join(e.SnapRoot, "bin", "podman")
+}
+
 func (e Env) SeccompProfilePath() string {
 	return filepath.Join(e.SnapRoot, "usr", "share", "containers", "seccomp.json")
 }
@@ -253,6 +267,11 @@ func Resolve(getenv func(string) string, executable string) (Env, error) {
 
 	app := getenv(AppEnvVar)
 	if app == "" {
+		// snapd exports SNAP_APP_NAME for the launched app; older callers
+		// and tests use SNAP_COMMAND_NAME.
+		app = getenv("SNAP_APP_NAME")
+	}
+	if app == "" {
 		app = getenv("SNAP_COMMAND_NAME")
 	}
 
@@ -376,14 +395,7 @@ func scrubLoaderEnv(m map[string]string) {
 	}
 }
 
-// BuildDistroboxEnv constructs the environment for the upstream distrobox
-// binary: snap/loader variables are scrubbed, real HOME is restored, and
-// stable paths are provided for generated entries, helper scripts and
-// containers configuration.
-func BuildDistroboxEnv(base []string, e Env) []string {
-	m := envMap(base)
-	scrubLoaderEnv(m)
-
+func applyDistroboxEnv(m map[string]string, e Env) {
 	origPath := m["PATH"]
 	path := filepath.Join(e.BinDir()) + ":" + filepath.Join(e.SnapRoot, "bin")
 	if origPath != "" {
@@ -406,6 +418,35 @@ func BuildDistroboxEnv(base []string, e Env) []string {
 	m["CONTAINERS_CONF"] = e.ContainersConfPath()
 	m["CONTAINERS_STORAGE_CONF"] = e.StorageConfPath()
 	m["CONTAINERS_REGISTRIES_CONF"] = e.RegistriesConfPath()
+}
+
+// BuildDistroboxEnv constructs the environment for the upstream distrobox
+// binary: snap/loader variables are scrubbed, real HOME is restored, and
+// stable paths are provided for generated entries, helper scripts and
+// containers configuration.
+func BuildDistroboxEnv(base []string, e Env) []string {
+	m := envMap(base)
+	scrubLoaderEnv(m)
+	applyDistroboxEnv(m, e)
+	return envSlice(m)
+}
+
+// BuildToolboxdEnv constructs the fixed environment toolboxd uses for its
+// distrobox/podman wrapper commands. In addition to the CLI wrapper
+// environment it discards daemon-inherited DBX_* and CONTAINERS_* overrides
+// so a user manager's environment cannot redirect auto-creation to another
+// image, enable pulling, or change the container manager. DBX_NON_INTERACTIVE
+// keeps any fallback distrobox prompt from blocking the PTY.
+func BuildToolboxdEnv(base []string, e Env) []string {
+	m := envMap(base)
+	scrubLoaderEnv(m)
+	for k := range m {
+		if strings.HasPrefix(k, "DBX_") || strings.HasPrefix(k, "CONTAINERS_") {
+			delete(m, k)
+		}
+	}
+	applyDistroboxEnv(m, e)
+	m["DBX_NON_INTERACTIVE"] = "1"
 	return envSlice(m)
 }
 

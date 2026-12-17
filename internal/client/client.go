@@ -28,7 +28,11 @@ type Config struct {
 	Stderr           io.Writer
 	Environ          []string
 	HandshakeTimeout time.Duration
-	DefaultWinsize   pty.Winsize
+	// StartTimeout bounds writing Start and waiting for Started. It is
+	// separate from HandshakeTimeout because the server may auto-create the
+	// default container before spawning the PTY session. Default 2 minutes.
+	StartTimeout   time.Duration
+	DefaultWinsize pty.Winsize
 }
 
 // Run connects to toolboxd, runs one session, and returns the exit code that
@@ -54,6 +58,9 @@ func Run(ctx context.Context, cfg Config) (code int, err error) {
 	}
 	if cfg.HandshakeTimeout <= 0 {
 		cfg.HandshakeTimeout = 5 * time.Second
+	}
+	if cfg.StartTimeout <= 0 {
+		cfg.StartTimeout = 2 * time.Minute
 	}
 	if cfg.DefaultWinsize.Rows == 0 && cfg.DefaultWinsize.Cols == 0 {
 		cfg.DefaultWinsize = pty.Winsize{Rows: 24, Cols: 80}
@@ -108,6 +115,11 @@ func Run(ctx context.Context, cfg Config) (code int, err error) {
 		return 1, fmt.Errorf("server protocol version %d, client supports %d", version, protocol.Version)
 	}
 
+	// The server may auto-create the default container between Start and
+	// Started, so allow a much longer start timeout than the Hello handshake.
+	if err := conn.SetDeadline(time.Now().Add(cfg.StartTimeout)); err != nil {
+		return 1, err
+	}
 	ws := cfg.DefaultWinsize
 	if pty.IsTerminalFile(cfg.Stdin) {
 		if got, err := pty.GetWinsizeFile(cfg.Stdin); err == nil {

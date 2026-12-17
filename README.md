@@ -1,18 +1,29 @@
 # distrobox-snap (Distrobox v2 + rootless Podman snap)
 
-Snap packaging skeleton for the Ubuntu Core Desktop mutable CLI
-environment: rootless Podman with Distrobox v2, wrapped for strict snap
-confinement using the C1 configuration (native overlayfs, pasta,
-`cgroupfs`, host file-capped uidmap helpers, nested container AppArmor
-profile). It also carries the P1a `toolboxd`/`toolbox-shell` protocol
-implementation; the user daemon and the `toolbox` snapd interface are
-follow-up work. The `distrobox` app uses the `rootless-container` snapd
-interface for container runtime policy.
+Snap packaging for the Ubuntu Core Desktop mutable CLI environment:
+rootless Podman with Distrobox v2, wrapped for strict snap confinement
+using the C1 configuration (native overlayfs, pasta, `cgroupfs`, host
+file-capped uidmap helpers, nested container AppArmor profile). The
+`distrobox` CLI and the per-user `toolboxd` service use the
+`rootless-container` snapd interface for container runtime policy.
+`toolboxd` runs as a user-scope daemon, listens on the snap-private
+`toolbox.sock`, auto-creates the fixed default `ubuntu` container from
+the local offline image, and pairs with the static `toolbox-shell`
+client through the `toolbox` snapd interface. `toolboxd` also filters
+the globally enabled user-manager starts so only real extrausers
+desktop accounts run it.
 
 ## Repository layout
 
-- `cmd/toolboxd`, `cmd/toolbox-shell` — P1a cross-snap terminal bridge
-  (static Go binaries; protocol in `PROTOCOL.md`).
+- `cmd/toolboxd`, `cmd/toolbox-shell` — cross-snap terminal bridge
+  (static Go binaries; protocol in `PROTOCOL.md`). `toolboxd` is the
+  `daemon-scope: user` service in the snap; `toolbox-shell` is the
+  privilege-free static client.
+- `internal/userfilter` — desktop-user check against Ubuntu Core's
+  extrausers passwd database (`/var/lib/extrausers/passwd`) plus
+  `SNAP_REAL_HOME`, rejecting root, system users, GDM dynamic
+  greeter/wizard users (systemd userdb only, `/run/gdm3/home/...`) and
+  accounts without `/home/<name>`.
 - `cmd/distrobox-wrapper` — scrubs `LD_*`/`SNAP_*`, writes config and
   helper script copies under `$SNAP_USER_COMMON` on revision change, and
   execs the upstream Distrobox v2 binary with stable paths.
@@ -27,8 +38,12 @@ interface for container runtime policy.
 - `internal/crunwrap` — crun wrapper profile resolution and OCI config
   rewriting.
 - `snap/snapcraft.yaml` — snapcraft recipe (`core26`, strict, amd64 +
-  arm64, `grade: devel` while the daemon and toolbox interface are still
-  missing).
+  arm64): `distrobox` CLI, `toolboxd` user service (`daemon: simple`,
+  `daemon-scope: user`, `restart-condition: on-failure`, app-level
+  `toolbox` slot, plugs `home`, `network`, `network-bind`,
+  `rootless-container`) and privilege-free `toolbox-shell` client;
+  top-level `toolbox` slot declares the `toolbox` interface.
+  `grade: devel` remains until the VM/interface checks complete.
 - `snap/patches/distrobox-v2-snap.patch` — minimal upstream patch for
   refresh-stable executable paths, offline icon generation, unreadable
   optional config files, and scrubbing snap paths/env vars from container
@@ -82,13 +97,53 @@ wrapper writes:
   (so container bind mounts stay valid across refreshes and helper
   updates are picked up).
 
-The `distrobox` app plugs `home`, `network`, `network-bind` and
-`rootless-container` (the super-privileged C1 container policy,
-replacing plain `userns`). The `toolbox-shell` app deliberately has no
-container privileges. The future `toolboxd` app will also need its own
-`rootless-container` plug.
-Do not enable Podman's systemd cgroup manager: C1 showed D-Bus
-`StartTransientUnit` is a sandbox escape.
+The `distrobox` app and the `toolboxd` app both plug `home`, `network`,
+`network-bind` and `rootless-container` (the super-privileged C1
+container policy, replacing plain `userns`); `toolboxd` additionally
+carries the app-level `toolbox` slot (the interface supplies
+bind/listen/accept seccomp). The `toolbox-shell` app deliberately has
+no container privileges and no plugs.
+Do not enable Podman's systemd cgroup manager or grant session D-Bus
+`StartTransientUnit`: C1 showed that is a sandbox escape. `toolboxd`
+does not use the session D-Bus.
+
+## toolboxd user service and offline auto-create
+
+`toolboxd` is generated as a global user-scope unit
+(`snap.distrobox.toolboxd.service`), so systemd starts it in every user
+manager (root, the GDM greeter, the first-boot wizard and real desktop
+users). Before provisioning config, listening on the socket or creating
+a container, it checks that the current UID is a regular account in
+`/var/lib/extrausers/passwd` with home `/home/<name>`, a non-disabled
+shell and matching `SNAP_REAL_HOME`. GDM's dynamic greeter/wizard
+accounts are systemd-userdb-only with `/run/gdm3/home/...`; root and
+system users are not in extrausers. Ineligible managers log a message
+and exit 0 (so `restart-condition: on-failure` does not loop), leaving
+no socket or container behind. The same check is repeated by the
+backend before each session/auto-create as a defense in depth for an
+already-running daemon.
+
+On an eligible user's first session, the distrobox backend runs through
+the snap wrapper environment (`$SNAP/bin/distrobox-wrapper` and
+`$SNAP/bin/podman`; `toolboxd` resolves the snap layout, sets
+`DISTROBOX_SNAP_APP=toolboxd`, restores the real home and XDG/containers
+paths, and strips `DBX_*`/`CONTAINERS_*` overrides inherited from the
+user manager). Under an in-process mutex plus an `flock` on
+`$SNAP_USER_COMMON/toolboxd-create.lock`, it checks
+`podman container exists ubuntu`; if missing, it verifies
+`podman image exists localhost/ubuntu-toolbox:26.04` and then runs
+`distrobox create --name ubuntu --image localhost/ubuntu-toolbox:26.04 --yes`.
+A missing offline image fails without any pull attempt. After ensuring
+the container exists, it runs the fixed `distrobox enter ubuntu` on the
+server PTY. The daemon emits no OSC 777 sequences (container tracking
+belongs to the container shell environment, not the daemon).
+Environment variables that conmon scrubs are not relied on: the crun
+wrapper resolves its snap root/AppArmor profile from argv[0] and builds
+its own library paths.
+
+`toolbox-shell` has a separate 2-minute `StartTimeout` for waiting for
+`Started` (default `HandshakeTimeout` remains 5s for Hello), so a slow
+first offline container creation does not break the handshake.
 
 ## Build and tests
 
@@ -113,16 +168,20 @@ env -u no_proxy -u NO_PROXY snapcraft pack
 
 The built snap lands in the repo root; inspect it with `unsquashfs -l`
 or `unsquashfs`. Runtime VM checks (rootless container creation under
-strict confinement with the `rootless-container` interface) are deferred
-to R4/V3.
+strict confinement, offline auto-create, interface connection and live
+user-manager filtering) remain V3 items.
 
 ## Components
 
-- `toolboxd` — per-user daemon listening on a Unix socket (mode `0600`).
-  It verifies the peer UID with `SO_PEERCRED`, allocates a server-side PTY
-  via `/dev/ptmx` in the daemon's `/dev/pts` view, runs the fixed backend
-  command (`distrobox enter <container>` by default), and relays bytes,
-  resizes and signals. Strict-snap private devpts behavior is a P1b VM check.
+- `toolboxd` — per-user daemon listening on a Unix socket (mode `0600`)
+  at `$XDG_RUNTIME_DIR/toolbox.sock` (snap-private
+  `/run/user/<uid>/snap.distrobox/toolbox.sock`). It verifies the peer
+  UID with `SO_PEERCRED`, checks the account is a real desktop user,
+  allocates a server-side PTY via `/dev/ptmx` in the daemon's `/dev/pts`
+  view, ensures the fixed default container exists offline (locked,
+  no pull), runs the fixed backend command (`distrobox enter ubuntu`
+  through the snap wrapper/environment), and relays bytes, resizes and
+  signals.
 - `toolbox-shell` — static client. It checks the protocol version, sends
   terminal size and an allowlisted environment (`TERM`, `COLORTERM`, `LANG`,
   `LC_*`, capped at 32 entries), puts the local terminal in raw mode,
@@ -167,7 +226,17 @@ Flags:
 - `-container NAME` — fixed default container for all sessions (default
   `ubuntu`, validated against `^[a-zA-Z0-9]+([._-][a-zA-Z0-9]+)*$`).
 - `-backend distrobox|exec` — default `distrobox`.
-- `-distrobox PATH` — distrobox executable (default `distrobox`).
+- `-distrobox PATH` — distrobox wrapper/executable (inside the snap the
+  default is the snap's `bin/distrobox-wrapper`, not the bare upstream
+  binary).
+- `-podman PATH` — podman wrapper/executable for the existence checks
+  (inside the snap the default is `$SNAP/bin/podman`).
+- `-image IMAGE` — offline image for auto-creating a missing container
+  (default `localhost/ubuntu-toolbox:26.04`).
+- `-account-file PATH` — extrausers passwd file for the desktop-user
+  check. Inside a snap it defaults to `/var/lib/extrausers/passwd` and
+  is always enforced; outside a snap an explicit path enables the same
+  check for local tests/smoke runs.
 - `-backend-cmd "CMD ARGS"` — server-side test backend used with
   `-backend=exec` (for example `/bin/sh -i`); arguments are split on
   whitespace without shell quoting. This flag is for tests only.
@@ -224,10 +293,15 @@ slot snap's private runtime directory when started as a snap user service.
 - `SO_PEERCRED` check requires the connecting UID to match the daemon user;
   mismatches receive `Error(permission)` before any handshake or spawn.
 - Fixed scope: no client-supplied command, argv or container name is
-  accepted; sessions always use the configured default container. With the
-  `distrobox` backend, whether/how `distrobox enter <configured-container>`
-  creates that default container is delegated to distrobox (not implemented
-  or tested in this PoC).
+  accepted; sessions always use the configured default container. The
+  `distrobox` backend auto-creates a missing container only from the
+  configured local offline image, under a lock, and refuses to pull.
+- Per-user manager filtering: only real extrausers desktop accounts may
+  start the daemon or spawn sessions; root, GDM greeter, initial-setup
+  wizard/dynamic users and system users exit cleanly with no socket or
+  container. The backend re-checks before auto-create/session spawn.
+- The daemon never emits OSC 777; no systemd cgroup manager or session
+  D-Bus is used.
 - Environment allowlist (`TERM`, `COLORTERM`, `LANG`, `LC_*`) validated on
   both sides and capped at 32 entries client-side; `SNAP*` and `LD_*`
   scrubbed from the daemon environment before spawning the child.
@@ -286,22 +360,41 @@ SIGTERM, cancelable stdin pump including fds above `FD_SETSIZE`, local
 
 Wrapper coverage additionally includes containers/storage config
 generation, revision-change regeneration, per-app config isolation,
-`SNAP_*`/`LD_*` env scrubbing, stable `DISTROBOX_PATH` and helper-script
-paths, crun wrapper path/profile resolution (including parallel instances
-and future `toolboxd`), OCI config profile injection, and staged library
-path setup.
+`SNAP_*`/`LD_*`/`DBX_*`/`CONTAINERS_*` env scrubbing, stable
+`DISTROBOX_PATH` and helper-script paths, crun wrapper path/profile
+resolution (including parallel instances and `toolboxd`), OCI config
+profile injection, and staged library path setup. Backend tests cover
+offline container auto-create, existing-container skip, missing-image
+refusal without pull, locked concurrent auto-create, failed-create lock
+release, and account-check blocking before any command. Userfilter tests
+cover real extrausers users and rejection of root, system users, GDM
+greeter/wizard names/homes, disabled shells and mismatched
+`SNAP_REAL_HOME`.
 
-## Not covered (R4 / V3)
+## Not covered (V3 remaining)
 
+- Real offline auto-create of `ubuntu` from `localhost/ubuntu-toolbox:26.04`
+  inside a booted image and rootless Podman/Distrobox runtime check with
+  the `rootless-container` snapd interface (including preseeded read-only
+  image store/uidmap hostfs under confinement).
+- Real `toolbox` snapd interface connection from a terminal snap, socket
+  path/mode, client execution and end-to-end PTY session through the
+  connected interface.
+- Live verification that systemd user-manager starts for root, GDM
+  greeter, initial-setup wizard/dynamic users and system users exit
+  cleanly without sockets/containers, and that a real logged-in extrausers
+  desktop user starts the daemon.
+- Refresh/revert behaviour of the user service (currently default
+  `restart`; a mid-session refresh will stop `toolboxd` and terminate
+  active PTY sessions; `endure` was not adopted without verifying old
+  revision mounts/orphan behaviour).
 - Strict VM runtime checks of Distrobox v2 containers with the
   `rootless-container` snapd interface (C2 policy and seccomp delta).
-- `toolboxd` user service, auto-creation of the default container and
-  terminal integration (Ptyxis, OSC 777).
+- Terminal integration (Ptyxis, OSC 777 emitted by the container shell
+  environment).
 - Host desktop entry/icon visibility: the wrapper keeps XDG config/data
   under `$SNAP_USER_COMMON` because the strict home interface denies
   top-level hidden home directories; exporting entries/icons to the host
   desktop needs future interface work.
-- Preseeded read-only image store and VM verification of the hostfs
-  uidmap symlinks under the `rootless-container` policy.
 - `arm64` package availability and VM verification (recipe declares arm64
   with the same stage-packages).

@@ -178,8 +178,11 @@ client                                  server
   |<------------------- EOF/close -------|
 ```
 
-Handshake (`Hello`/`HelloAck` and `Start`/`Started`) is bounded by a server
-handshake timeout (default 5 seconds).
+The server bounds receiving `Hello`/`HelloAck` and `Start` with its handshake
+timeout (default 5 seconds). The client uses its own short handshake timeout
+for dial/Hello, then a separate `StartTimeout` (default 2 minutes) while
+waiting for `Started`, because the server may auto-create the default
+container before spawning the PTY session.
 
 ### Half-close and EOF
 

@@ -131,3 +131,74 @@ func TestRunStdinPumpCancelable(t *testing.T) {
 		t.Fatalf("read %q from stdin pipe, want x", one)
 	}
 }
+
+func TestRunAllowsSlowStartedWithStartTimeout(t *testing.T) {
+	dir := shortSocketDir(t)
+	path := filepath.Join(dir, "s")
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln.SetUnlinkOnClose(false)
+	defer func() {
+		_ = ln.Close()
+		_ = os.Remove(path)
+	}()
+
+	serverDone := make(chan error, 1)
+	go func() {
+		conn, err := ln.AcceptUnix()
+		if err != nil {
+			serverDone <- err
+			return
+		}
+		defer conn.Close()
+		fc := protocol.NewFramedConn(conn)
+		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+		if f, err := fc.ReadFrame(); err != nil || f.Type != protocol.MsgHello {
+			serverDone <- err
+			return
+		}
+		if err := fc.WriteFrame(protocol.MsgHelloAck, protocol.EncodeHello(protocol.Version)); err != nil {
+			serverDone <- err
+			return
+		}
+		if f, err := fc.ReadFrame(); err != nil || f.Type != protocol.MsgStart {
+			serverDone <- err
+			return
+		}
+		// Simulate auto-create delay longer than HandshakeTimeout but shorter
+		// than StartTimeout.
+		time.Sleep(300 * time.Millisecond)
+		if err := fc.WriteFrame(protocol.MsgStarted, protocol.EncodeStarted("ubuntu")); err != nil {
+			serverDone <- err
+			return
+		}
+		if err := fc.WriteFrame(protocol.MsgExit, protocol.EncodeExit(protocol.ExitStatus{ExitCode: 0})); err != nil {
+			serverDone <- err
+			return
+		}
+		serverDone <- nil
+	}()
+
+	devNull, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer devNull.Close()
+	code, runErr := client.Run(context.Background(), client.Config{
+		SocketPath:       path,
+		Stdin:            devNull,
+		Stdout:           io.Discard,
+		Stderr:           io.Discard,
+		Environ:          []string{"TERM=xterm"},
+		HandshakeTimeout: 100 * time.Millisecond,
+		StartTimeout:     time.Second,
+	})
+	if code != 0 || runErr != nil {
+		t.Fatalf("Run = (%d, %v), want (0, nil)", code, runErr)
+	}
+	if err := <-serverDone; err != nil {
+		t.Fatalf("fake server: %v", err)
+	}
+}
