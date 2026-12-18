@@ -989,8 +989,11 @@ func TestCreatorCreateUsesMatchingProfileDefaults(t *testing.T) {
 	if !strings.Contains(strictArgs, "--label distrobox.snap.profile=strict") {
 		t.Errorf("strict Create argv missing strict label: %s", strictArgs)
 	}
-	if strings.Contains(strictArgs, ":/home/alice/Documents") {
+	if strings.Contains(strictArgs, ":/home/alice/Documents") || strings.Contains(strictArgs, ":/home/alice/Shared") {
 		t.Errorf("strict Create mounted default profile shares: %s", strictArgs)
+	}
+	if _, err := os.Lstat(filepath.Join(env.RealHome, "Shared")); !os.IsNotExist(err) {
+		t.Errorf("strict Create created host Shared: %v", err)
 	}
 	strictSnapPath, _ := env.ContainerProfilePath("strictbox")
 	strictSnap, err := profile.LoadSnapshot(strictSnapPath, "strictbox", env.RealHome)
@@ -1014,8 +1017,14 @@ func TestCreatorCreateUsesMatchingProfileDefaults(t *testing.T) {
 	if !strings.Contains(defaultArgs, "--label distrobox.snap.profile=default") {
 		t.Errorf("default Create argv missing default label: %s", defaultArgs)
 	}
-	if !strings.Contains(defaultArgs, "--volume "+filepath.Join(env.RealHome, "Documents")+":/home/alice/Documents:rprivate") {
-		t.Errorf("default Create argv missing Documents share: %s", defaultArgs)
+	if !strings.Contains(defaultArgs, "--volume "+filepath.Join(env.RealHome, "Shared")+":/home/alice/Shared:rprivate") {
+		t.Errorf("default Create argv missing Shared share: %s", defaultArgs)
+	}
+	if strings.Contains(defaultArgs, ":/home/alice/Documents") {
+		t.Errorf("default Create mounted non-default Documents share: %s", defaultArgs)
+	}
+	if info, err := os.Lstat(filepath.Join(env.RealHome, "Shared")); err != nil || !info.IsDir() {
+		t.Errorf("default Create did not create host Shared: %v, %v", info, err)
 	}
 	defaultSnapPath, _ := env.ContainerProfilePath("defaultbox")
 	defaultSnap, err := profile.LoadSnapshot(defaultSnapPath, "defaultbox", env.RealHome)

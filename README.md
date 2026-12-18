@@ -57,8 +57,10 @@ auto-creating the default container.
   v2 snapshots normalize missing defaults (such as `shm_size`).
 - `internal/isolated` — isolated feature resolver (sockets/devices,
   validated shares), direct `podman create` argv builder, shared creator
-  with private-home mountpoint stubs and missing-directory handling,
-  config-hash reconciliation planning/recreate, direct `podman exec`
+  with private-home mountpoint stubs, XDG user-directory seeding,
+  `~/Shared` creation and empty-stub cleanup on share removal,
+  missing-directory handling, config-hash reconciliation
+  planning/recreate, direct `podman exec`
   session preparation (strict env allowlist, private xauth copy) and
   `podman start`/setup-log waiting. Create/reconcile hold the shared
   per-container operation lock around podman create and snapshot writes.
@@ -404,14 +406,21 @@ check; `xeyes` works once these variables are present.
 ## Toolbox profiles: default, strict, and classic opt-in
 
 The snap defaults to the schema v2 **default** profile: isolated
-dotfiles in a private home plus the visible host folders `Desktop`,
-`Documents`, `Downloads`, `Music`, `Pictures`, `Public`, `Templates`
-and `Videos` mounted read-write at matching `/home/<user>/<Folder>`
-paths. **strict** keeps isolated dotfiles with zero automatic host
-folder shares (explicit validated directory shares are still allowed).
-**classic** remains the upstream Distrobox opt-in path with full host
-sharing and explicitly records `"isolation": "reduced"` in the profile
-metadata.
+dotfiles in a private home plus only host `~/Shared` mounted read-write
+at `/home/<user>/Shared`. Host `~/Shared` is created on first default
+container create when absent (an existing symlink or non-directory is
+rejected). **strict** keeps isolated dotfiles with zero automatic host
+folder shares (explicit validated directory shares are still allowed)
+and does not create `~/Shared`. **classic** remains the upstream
+Distrobox opt-in path with full host sharing and explicitly records
+`"isolation": "reduced"` in the profile metadata.
+
+New private container homes seed `~/Shared` only when it is a configured
+share. They also seed `.config/user-dirs.conf` with `enabled=False` and
+`.config/user-dirs.dirs` with the unused XDG directories set to `$HOME`
+and `XDG_DOWNLOAD_DIR` set to `$HOME/Shared` when `Shared` is shared
+(otherwise `$HOME`), and never create `Desktop`, `Documents`,
+`Downloads`, `Music`, `Pictures`, `Public`, `Templates`, or `Videos`.
 
 The versioned user configuration lives at
 `$SNAP_USER_COMMON/config/toolbox-profile.json` (atomic 0600 save;
@@ -437,14 +446,7 @@ component derived from the container name.
     "home": {
       "mode": "isolated",
       "shares": [
-        {"source": "Desktop", "mode": "rw"},
-        {"source": "Documents", "mode": "rw"},
-        {"source": "Downloads", "mode": "rw"},
-        {"source": "Music", "mode": "rw"},
-        {"source": "Pictures", "mode": "rw"},
-        {"source": "Public", "mode": "rw"},
-        {"source": "Templates", "mode": "rw"},
-        {"source": "Videos", "mode": "rw"}
+        {"source": "Shared", "mode": "rw"}
       ]
     },
     "display": {"wayland": true, "x11": false},
@@ -522,13 +524,14 @@ Defaults, shares and validation:
   legacy targets are never serialized or honored in schema v2
   configs/snapshots (and cannot create new schema v2 containers), while
   existing v1 snapshots still load in memory for their containers.
-- `default` starts with the eight visible home folders above in that
-  deterministic order, all `mode: "rw"`; `strict` starts with
-  `home.shares: []` (zero automatic host folders). Edit a folder's
+- `default` starts with only `Shared` (`mode: "rw"`); `strict` starts
+  with `home.shares: []` (zero automatic host folders). Edit a folder's
   `mode` to `"ro"`/`"rw"`, remove its entry to hide it, or add another
   directory share entry. Set `"shares": []` explicitly to remove all
-  default entries. Removing an entry hides the mountpoint (the empty
-  private-home stub remains).
+  default entries. Removing an entry hides the mountpoint; on
+  recreate/reconcile the removed empty mountpoint stub is deleted from
+  the private home with non-recursive `rmdir` only, while non-empty
+  directories and host paths are left untouched.
 - Each `home.shares` entry is `{"source": "...", "mode": "ro"|"rw"}`
   (an optional `target` is accepted only when it exactly matches the
   derived path-preserving target; the v1 migration marker `"legacy"` is
@@ -703,7 +706,9 @@ config change, or a missing host directory appearing/disappearing), the
 backend first verifies the recorded image is present locally, runs
 `podman rm -f <container>`, and recreates it with the same name/image and
 new args, preserving the private home directory
-(`$SNAP_USER_COMMON/homes/<slug>`) and its files. Reconciliation holds
+(`$SNAP_USER_COMMON/homes/<slug>`) and its files and removing empty
+private stubs for shares that are no longer configured (never touching
+host paths or non-empty directories). Reconciliation holds
 the shared per-container lock across the image check, `rm -f`, recreate
 and snapshot update so the D-Bus proxy scanner/monitor cannot delete the
 proxy directory or snapshot while the container is briefly absent; a
@@ -776,8 +781,9 @@ Open live-verification items for this profile: rootless `--device` for
 devpts/rshared mounts under strict snap confinement; nested private
 runtime-dir socket binds; X11 opt-in with private xauth and MIT-SHM
 fallback; GUI/audio session verification of an auto-created sandbox
-container; default visible-folder bind mounts read/write at matching
-`/home/<user>/<Folder>` paths, strict zero auto-mounts, missing-folder
+container; default `~/Shared` bind mount read/write at
+`/home/<user>/Shared` with XDG user-dir seeding and empty-stub cleanup,
+strict zero auto-mounts and no `~/Shared` creation, missing-folder
 stub/skip behavior, nested mount ordering, and recreate-on-share-change
 reconciliation preserving the private home in a live rootless Podman VM.
 For the filtered D-Bus proxy (V5): `toolboxd` can

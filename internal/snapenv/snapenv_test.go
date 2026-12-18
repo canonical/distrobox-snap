@@ -814,7 +814,7 @@ func TestProvisionEnsuresDefaultProfileConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{`"version": 2`, `"default_profile": "default"`, `"network": "pasta"`, `"mode": "proxy"`, `"shm_size": "512m"`, `"ssh_agent": {`, `"source": "Desktop"`, `"isolation": "reduced"`} {
+	for _, want := range []string{`"version": 2`, `"default_profile": "default"`, `"network": "pasta"`, `"mode": "proxy"`, `"shm_size": "512m"`, `"ssh_agent": {`, `"source": "Shared"`, `"isolation": "reduced"`} {
 		if !strings.Contains(string(data), want) {
 			t.Fatalf("default profile missing %q:\n%s", want, data)
 		}

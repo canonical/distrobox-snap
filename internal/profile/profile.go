@@ -1,6 +1,6 @@
 // Package profile defines the versioned toolbox profile schema and the
 // per-container profile snapshot. Schema v2 has three profiles: default
-// (isolated dotfiles plus visible home folders shared read-write by default),
+// (isolated dotfiles plus only ~/Shared mounted read-write by default),
 // strict (isolated dotfiles, no automatic host folders), and classic
 // (upstream Distrobox opt-in with explicitly flagged reduced isolation).
 package profile
@@ -21,8 +21,8 @@ const (
 	// Version is the current toolbox profile schema version.
 	Version = 2
 
-	// ProfileDefault is the new default profile: isolated dotfiles plus
-	// configured visible host folders.
+	// ProfileDefault is the default profile: isolated dotfiles plus only
+	// ~/Shared mounted read-write by default.
 	ProfileDefault = "default"
 	// ProfileStrict is the isolated profile with zero automatic shares.
 	ProfileStrict = "strict"
@@ -396,8 +396,7 @@ func DefaultStrict() SandboxProfile {
 }
 
 // DefaultDefault returns the default sandbox profile defaults: isolated
-// dotfiles plus the visible host home folders mounted read-write at
-// matching /home/<user>/<Folder> paths.
+// dotfiles plus host ~/Shared mounted read-write at /home/<user>/Shared.
 func DefaultDefault() SandboxProfile {
 	p := DefaultStrict()
 	p.Home.Shares = DefaultHomeShares()

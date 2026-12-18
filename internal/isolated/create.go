@@ -560,6 +560,17 @@ func (c *Creator) createWithProfile(ctx context.Context, opts CreateOptions, use
 		return fmt.Errorf("sandbox profile: %w", err)
 	}
 	p = canonical
+	if kind == profile.ProfileDefault {
+		requestedShares, err := profile.ResolveShares(c.Env.RealHome, p.Home.Shares)
+		if err != nil {
+			return fmt.Errorf("sandbox profile: %w", err)
+		}
+		if sharesIncludeRelPath(requestedShares, profile.DefaultSharedFolder) {
+			if err := ensureHostSharedDir(c.Env.RealHome); err != nil {
+				return err
+			}
+		}
+	}
 	var isolatedHome string
 	if p.Home.Mode != profile.HomeModeIsolated {
 		return errors.New("home mode host is not allowed in non-classic profiles")
@@ -568,12 +579,35 @@ func (c *Creator) createWithProfile(ctx context.Context, opts CreateOptions, use
 	if err != nil {
 		return err
 	}
+	privateHomeExisted := false
+	if info, err := os.Lstat(isolatedHome); err == nil {
+		privateHomeExisted = true
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return fmt.Errorf("create isolated home %s: not a directory", isolatedHome)
+		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("stat isolated home %s: %w", isolatedHome, err)
+	}
 	if err := ensurePrivateDir(isolatedHome); err != nil {
 		return fmt.Errorf("create isolated home %s: %w", isolatedHome, err)
 	}
 	resolvedShares, err := profile.ResolveShares(c.Env.RealHome, p.Home.Shares)
 	if err != nil {
 		return fmt.Errorf("resolve profile shares: %w", err)
+	}
+	if privateHomeExisted {
+		if snapPath, serr := c.Env.ContainerProfilePath(opts.Container); serr == nil {
+			if old, lerr := profile.LoadSnapshot(snapPath, opts.Container, c.Env.RealHome); lerr == nil && old.Sandbox != nil {
+				oldShares, rerr := profile.ResolveShares(c.Env.RealHome, old.Sandbox.Home.Shares)
+				if rerr != nil {
+					c.loggerf("warning: resolve old shares for %q stub cleanup: %v", opts.Container, rerr)
+				} else {
+					cleanupRemovedShareStubs(isolatedHome, oldShares, resolvedShares, c.loggerf)
+				}
+			}
+		}
+	} else if err := initializeContainerHome(isolatedHome, resolvedShares); err != nil {
+		return fmt.Errorf("initialize isolated home %s: %w", isolatedHome, err)
 	}
 	activeShares := make([]profile.ResolvedShare, 0, len(resolvedShares))
 	for _, share := range resolvedShares {

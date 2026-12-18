@@ -16,7 +16,7 @@ func TestDefaultSchemaV2(t *testing.T) {
 	if p.Classic.Preset != ProfileClassic || p.Classic.Isolation != IsolationReduced {
 		t.Fatalf("classic metadata = %+v", p.Classic)
 	}
-	wantFolders := []string{"Desktop", "Documents", "Downloads", "Music", "Pictures", "Public", "Templates", "Videos"}
+	wantFolders := []string{"Shared"}
 	if len(p.Default.Home.Shares) != len(wantFolders) {
 		t.Fatalf("default shares = %+v", p.Default.Home.Shares)
 	}
@@ -115,11 +115,11 @@ func TestEnsureConfigCreatesDefaultAndLoads(t *testing.T) {
 	if p.Version != 2 || p.DefaultProfile != ProfileDefault || !p.Default.Devices.GPU || p.Default.Display.X11 {
 		t.Fatalf("loaded defaults = %+v", p)
 	}
-	if len(p.Default.Home.Shares) != 8 || len(p.Strict.Home.Shares) != 0 {
+	if len(p.Default.Home.Shares) != 1 || len(p.Strict.Home.Shares) != 0 {
 		t.Fatalf("loaded shares default=%v strict=%v", p.Default.Home.Shares, p.Strict.Home.Shares)
 	}
 	data := string(mustReadFile(t, path))
-	for _, want := range []string{`"version": 2`, `"default_profile": "default"`, `"shm_size": "512m"`, `"ssh_agent": {`, `"isolation": "reduced"`, `"source": "Desktop"`} {
+	for _, want := range []string{`"version": 2`, `"default_profile": "default"`, `"shm_size": "512m"`, `"ssh_agent": {`, `"isolation": "reduced"`, `"source": "Shared"`} {
 		if !strings.Contains(data, want) {
 			t.Errorf("saved default config missing %q:\n%s", want, data)
 		}
@@ -139,7 +139,7 @@ func TestLoadMissingReturnsDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p.Version != 2 || p.DefaultProfile != ProfileDefault || len(p.Default.Home.Shares) != 8 {
+	if p.Version != 2 || p.DefaultProfile != ProfileDefault || len(p.Default.Home.Shares) != 1 {
 		t.Fatalf("missing config default = %+v", p)
 	}
 }
@@ -256,7 +256,7 @@ func TestLoadV1Migration(t *testing.T) {
 	if p.Strict.ShmSize != DefaultShmSize || p.Strict.SSHAgent.Enabled {
 		t.Errorf("migrated new fields = shm %q ssh %+v", p.Strict.ShmSize, p.Strict.SSHAgent)
 	}
-	if len(p.Default.Home.Shares) != 8 || p.DefaultProfile != ProfileStrict {
+	if len(p.Default.Home.Shares) != 1 || p.Default.Home.Shares[0].Source != DefaultSharedFolder || p.DefaultProfile != ProfileStrict {
 		t.Errorf("migrated default section = %+v default_profile=%q", p.Default.Home.Shares, p.DefaultProfile)
 	}
 	// A v1-migrated non-path-preserving legacy target is in-memory only and

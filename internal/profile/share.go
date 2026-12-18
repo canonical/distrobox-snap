@@ -312,24 +312,13 @@ func ValidateShareSyntax(shares []Share) error {
 	return nil
 }
 
-// DefaultHomeShares returns the default profile's visible home folders in
-// deterministic order (relative to the real home, read-write).
+// DefaultSharedFolder is the default profile's single host folder shared
+// read-write with containers.
+const DefaultSharedFolder = "Shared"
+
+// DefaultHomeShares returns the default profile's shared host folder.
 func DefaultHomeShares() []Share {
-	folders := []string{
-		"Desktop",
-		"Documents",
-		"Downloads",
-		"Music",
-		"Pictures",
-		"Public",
-		"Templates",
-		"Videos",
-	}
-	shares := make([]Share, 0, len(folders))
-	for _, folder := range folders {
-		shares = append(shares, Share{Source: folder, Mode: ShareModeRW})
-	}
-	return shares
+	return []Share{{Source: DefaultSharedFolder, Mode: ShareModeRW}}
 }
 
 // Canonicalize replaces share sources with canonical host paths while
