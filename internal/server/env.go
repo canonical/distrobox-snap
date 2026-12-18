@@ -26,7 +26,8 @@ func BuildChildEnv(base []string, client []protocol.EnvVar) ([]string, error) {
 		if strings.IndexByte(key, 0) >= 0 || strings.IndexByte(val, 0) >= 0 {
 			continue
 		}
-		if strings.HasPrefix(key, "SNAP") || strings.HasPrefix(key, "LD_") {
+		if strings.HasPrefix(key, "SNAP") || strings.HasPrefix(key, "LD_") ||
+			key == "TOOLBOX_SESSION_ID" {
 			continue
 		}
 		env[key] = val

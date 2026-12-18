@@ -44,6 +44,15 @@ type EnvBackend interface {
 	CommandWithEnv(container string, env []string) (*exec.Cmd, error)
 }
 
+// SessionCleanupBackend is an optional extension implemented by backends
+// whose session process runs inside a container (podman exec). The server
+// calls it when a session ends to terminate any container processes tagged
+// with the server-generated session token; killing the local podman client
+// alone leaves them running.
+type SessionCleanupBackend interface {
+	CleanupSession(container, sessionID string, env []string) error
+}
+
 // RunResult is the result of one non-interactive helper command.
 type RunResult struct {
 	Stdout   string
@@ -335,6 +344,80 @@ func (b DistroboxBackend) isolatedCommand(container string, env []string, workDi
 	cmd.Env = spec.ProcessEnv
 	cmd.Dir = workDir
 	return cmd, nil
+}
+
+// CleanupSession terminates processes in a sandbox container that were
+// tagged with the server-generated per-session token. The local podman exec
+// client exiting does not close the container-side exec PTY, so the shell
+// would otherwise survive a terminal being closed or killed.
+func (b DistroboxBackend) CleanupSession(container, sessionID string, env []string) error {
+	if err := protocol.ValidateContainerName(container); err != nil {
+		return err
+	}
+	if !isolated.ValidSessionID(sessionID) {
+		return errors.New("invalid session id")
+	}
+	if b.SnapEnv == nil {
+		return nil
+	}
+	snapshotPath, err := b.SnapEnv.ContainerProfilePath(container)
+	if err != nil {
+		return nil
+	}
+	if _, err := os.Stat(snapshotPath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	snapshot, err := profile.LoadSnapshot(snapshotPath, container, b.SnapEnv.RealHome)
+	if err != nil {
+		return fmt.Errorf("load snapshot for session cleanup: %w", err)
+	}
+	if !profile.IsSandboxProfile(snapshot.Profile) || snapshot.Sandbox == nil || snapshot.Runtime == nil {
+		return nil
+	}
+	podman := b.PodmanBinary
+	if podman == "" {
+		podman = "podman"
+	}
+	script := fmt.Sprintf(`token='%s'
+for p in /proc/[0-9]*; do
+  [ -r "$p/environ" ] || continue
+  if grep -qzx "TOOLBOX_SESSION_ID=$token" "$p/environ" 2>/dev/null; then
+    pid=${p#/proc/}
+    [ "$pid" = "$$" ] && continue
+    kill -TERM "$pid" 2>/dev/null || true
+  fi
+done
+sleep 0.3
+for p in /proc/[0-9]*; do
+  [ -r "$p/environ" ] || continue
+  if grep -qzx "TOOLBOX_SESSION_ID=$token" "$p/environ" 2>/dev/null; then
+    pid=${p#/proc/}
+    [ "$pid" = "$$" ] && continue
+    kill -KILL "$pid" 2>/dev/null || true
+  fi
+done
+`, sessionID)
+	podmanEnv := snapenv.BuildIsolatedPodmanEnv(env, *b.SnapEnv)
+	timeout := b.SetupTimeout
+	if timeout <= 0 || timeout > 10*time.Second {
+		timeout = 10 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	res, err := b.runner().Run(ctx, []string{
+		podman, "exec", "--user", snapshot.Runtime.User,
+		container, "/bin/sh", "-c", script,
+	}, podmanEnv)
+	if err != nil {
+		return fmt.Errorf("cleanup session in %q: %w", container, err)
+	}
+	if res.ExitCode != 0 {
+		return fmt.Errorf("cleanup session in %q: podman exit %d: %s", container, res.ExitCode, commandOutput(res))
+	}
+	return nil
 }
 
 func (b DistroboxBackend) sessionWorkDir(env []string) (string, error) {

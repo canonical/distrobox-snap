@@ -994,7 +994,13 @@ slot snap's private runtime directory when started as a snap user service.
   group and reaps the direct child. Escalation stops once the direct child is
   reaped; background processes left in that group are not signaled afterward
   (PID-reuse safety) and may survive, though a session ends after the drain
-  timeout if one holds the PTY slave open.
+  timeout if one holds the PTY slave open. For sandbox containers, each
+  session shell is tagged with a server-generated `TOOLBOX_SESSION_ID`; when
+  the session ends, `toolboxd` runs a short `podman exec` cleanup that sends
+  SIGTERM then SIGKILL to all container processes carrying that token. This
+  terminates the container shell when the local `podman exec` client exits
+  (Podman leaves the container-side exec PTY alive otherwise) without
+  disturbing other sessions.
 - Client restores the local terminal termios on normal exit, error, fatal
   signal, or connection loss, and ignores `SIGPIPE` so a closed stdout cannot
   kill it while the terminal is raw. Fatal signals restore the terminal and

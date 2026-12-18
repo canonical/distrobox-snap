@@ -21,7 +21,13 @@ var (
 	localeValueRe  = regexp.MustCompile(`^[A-Za-z0-9._@+-]+$`)
 	localeKeyRe    = regexp.MustCompile(`^LC_[A-Za-z0-9_]+$`)
 	sessionValueRe = regexp.MustCompile(`^[A-Za-z0-9._:+-]+$`)
+	sessionIDRe    = regexp.MustCompile(`^[0-9a-f]{32}$`)
 )
+
+// ValidSessionID reports whether id is a server-generated per-session token.
+func ValidSessionID(id string) bool {
+	return sessionIDRe.MatchString(id)
+}
 
 func validTermValue(v string) bool {
 	return v != "" && len(v) <= 128 && termValueRe.MatchString(v)
@@ -123,6 +129,12 @@ func BuildExecEnv(snap profile.Snapshot, sessionEnv []string, xauthAvailable boo
 	}
 	if v, ok := input["COLORTERM"]; ok && validTermValue(v) {
 		out["COLORTERM"] = v
+	}
+	// Server-generated only (not in the client protocol allowlist): tags
+	// this container shell session so toolboxd can terminate its container
+	// processes when the terminal client disconnects.
+	if v, ok := input["TOOLBOX_SESSION_ID"]; ok && ValidSessionID(v) {
+		out["TOOLBOX_SESSION_ID"] = v
 	}
 	if v, ok := input["LANG"]; ok && validLocaleValue(v) {
 		out["LANG"] = v

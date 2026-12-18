@@ -634,6 +634,7 @@ func TestPrepareExecStrictEnvAndRewrites(t *testing.T) {
 		"PATH=/evil/snap/bin:/usr/bin",
 		"DISTROBOX_SNAP_APP=toolboxd",
 		"LD_PRELOAD=/evil.so",
+		"TOOLBOX_SESSION_ID=0123456789abcdef0123456789abcdef",
 	}
 	spec, err := PrepareExec(ExecOptions{
 		Env: env, Container: "ubuntu", Snapshot: snap, SessionEnv: session,
@@ -665,6 +666,7 @@ func TestPrepareExecStrictEnvAndRewrites(t *testing.T) {
 		"--env=XDG_SESSION_DESKTOP=ubuntu",
 		"--env=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
 		"--env=PWD=/home/alice",
+		"--env=TOOLBOX_SESSION_ID=0123456789abcdef0123456789abcdef",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("exec argv missing %q:\n%s", want, joined)
@@ -674,6 +676,7 @@ func TestPrepareExecStrictEnvAndRewrites(t *testing.T) {
 		"SSH_AUTH_SOCK", "unix:path=/run/user/1000/bus", "SYSTEMD_EXEC_PID",
 		"XDG_ACTIVATION_TOKEN", "ARBITRARY_SECRET", "LC_BAD", "snap.distrobox",
 		"/evil/snap/bin", "/run/user/1000/snap.session", "LD_PRELOAD",
+		"TOOLBOX_SESSION_ID=bad",
 	} {
 		if strings.Contains(joined, bad) {
 			t.Errorf("exec argv leaked %q:\n%s", bad, joined)

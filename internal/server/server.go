@@ -6,6 +6,8 @@ package server
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -534,6 +536,12 @@ func (s *Server) handleConn(conn *net.UnixConn) {
 		_ = fc.WriteError(protocol.ErrCodeBadRequest, err.Error())
 		return
 	}
+	sessionID, err := newSessionID()
+	if err != nil {
+		_ = fc.WriteError(protocol.ErrCodeInternal, "cannot generate session id")
+		return
+	}
+	env = append(env, "TOOLBOX_SESSION_ID="+sessionID)
 	var cmd *exec.Cmd
 	if eb, ok := s.cfg.Backend.(EnvBackend); ok {
 		cmd, err = eb.CommandWithEnv(s.cfg.Container, env)
@@ -560,6 +568,19 @@ func (s *Server) handleConn(conn *net.UnixConn) {
 	s.registerSession(sess)
 	defer s.unregisterSession(sess)
 	sess.run()
+	if cleaner, ok := s.cfg.Backend.(SessionCleanupBackend); ok {
+		if err := cleaner.CleanupSession(s.cfg.Container, sessionID, env); err != nil {
+			s.logger.Printf("session cleanup: %v", err)
+		}
+	}
+}
+
+func newSessionID() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
 }
 
 func (s *Server) handshakeError(fc *protocol.FramedConn, err error) {
