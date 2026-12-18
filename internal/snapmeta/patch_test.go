@@ -166,9 +166,66 @@ func TestDistroboxSnapPatchAppliesAndGuardsIsolatedProfile(t *testing.T) {
 		`Defaults env_keep += "DEBIAN_FRONTEND"`,
 		`Defaults env_keep += "APT_LISTCHANGES_FRONTEND"`,
 		`permit nopass setenv { DEBIAN_FRONTEND APT_LISTCHANGES_FRONTEND }`,
+		`if [ -f /run/.toolboxenv ] && [ ! -e /run/.distrobox.isolated ]; then`,
 	} {
 		if !strings.Contains(initScript, want) {
 			t.Errorf("patched distrobox-init missing %q", want)
+		}
+	}
+	const promptMarker = "if [ -f /run/.toolboxenv ] && [ ! -e /run/.distrobox.isolated ]; then\n"
+	if start := strings.Index(initScript, promptMarker); start < 0 {
+		t.Errorf("patched distrobox-init missing isolated-guarded PS1 prompt block")
+	} else {
+		bodyStart := start + len(promptMarker)
+		const blockEndMarker = "\nfi\n"
+		if end := strings.Index(initScript[bodyStart:], blockEndMarker); end < 0 {
+			t.Errorf("patched distrobox-init PS1 prompt block is unterminated")
+		} else {
+			block := initScript[bodyStart : bodyStart+end]
+			for _, want := range []string{
+				`export PS1="📦[\u@\$CONTAINER_ID \W]\$ "`,
+				`export PS1="📦[%n@\$CONTAINER_ID]%~%# "`,
+			} {
+				if !strings.Contains(block, want) {
+					t.Errorf("patched distrobox-init classic PS1 block missing %q", want)
+				}
+			}
+			// With the isolation guard taken, no PS1 override (and no
+			// package emoji prompt) remains for isolated containers.
+			outside := initScript[:start] + initScript[bodyStart+end+len(blockEndMarker):]
+			for _, line := range strings.Split(outside, "\n") {
+				if strings.Contains(line, "PS1") {
+					t.Errorf("patched distrobox-init PS1 override outside isolated guard: %q", line)
+				}
+			}
+		}
+	}
+	const skelCondition = `if { [ -n "${DISTROBOX_HOST_HOME-}" ] || [ "${isolated}" -eq 1 ]; } && [ -d "/etc/skel" ]; then`
+	if start := strings.Index(initScript, skelCondition); start < 0 {
+		t.Errorf("patched distrobox-init missing isolated /etc/skel seeding condition")
+	} else {
+		const skelEndMarker = "\tdone\nfi\n"
+		if end := strings.Index(initScript[start:], skelEndMarker); end < 0 {
+			t.Errorf("patched distrobox-init /etc/skel seeding loop is unterminated")
+		} else {
+			block := initScript[start : start+end+len(skelEndMarker)]
+			for _, want := range []string{
+				`skel_files="$(find /etc/skel/ -type f || :)"`,
+				`for skel_file in ${skel_files}; do`,
+				`[ ! -f "${container_user_home}/${file_path_for_home:+"${file_path_for_home}"/}${base_file_name}" ]`,
+				`[ ! -L "${container_user_home}/${file_path_for_home:+"${file_path_for_home}"/}${base_file_name}" ]`,
+				`cp "${skel_file}" "${container_user_home}/${file_path_for_home:+"${file_path_for_home}"/}${base_file_name}"`,
+				`chown "${container_user_uid}":"${container_user_gid}" "${container_user_home}/${file_path_for_home:+"${file_path_for_home}"/}${base_file_name}"`,
+			} {
+				if !strings.Contains(block, want) {
+					t.Errorf("patched distrobox-init isolated skel seeding missing %q", want)
+				}
+			}
+			for _, hardcoded := range []string{".bashrc", ".profile", ".bash_logout"} {
+				if strings.Contains(block, hardcoded) {
+					t.Errorf("patched distrobox-init isolated skel seeding hardcodes %q", hardcoded)
+				}
+			}
 		}
 	}
 	// devpts setup must remain in isolated mode (context is part of the

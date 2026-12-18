@@ -118,9 +118,11 @@ auto-creating the default container.
   refresh-stable executable paths, offline icon generation, unreadable
   optional config files, scrubbing snap paths/env vars from container
   environments, guarding optional `host-spawn` calls in the generated
-  login profile, skipping host-only integration in `distrobox-init` when
-  `/run/.distrobox.isolated` or `/run/host` is absent, strict isolated
-  env filtering / container-home workdir in upstream podman enter for
+  login profile, skipping host-only integration and the Distrobox PS1
+  override in `distrobox-init` when `/run/.distrobox.isolated` or
+  `/run/host` is absent, seeding absent `/etc/skel` files into isolated
+  private homes, strict isolated env filtering / container-home workdir in
+  upstream podman enter for
   containers labeled `default`, `strict` or legacy `isolated`, and an
   isolated guard in `distrobox-export` (no host desktop/autostart
   writes). Classic containers keep the upstream create/enter behavior.
