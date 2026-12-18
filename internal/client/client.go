@@ -323,7 +323,12 @@ func Run(ctx context.Context, cfg Config) (code int, err error) {
 				}
 				return 1, errors.New("cancelled")
 			}
-			if exitStatus != nil && errors.Is(rerr, io.EOF) {
+			// After Exit the server may close while our stdin-EOF frame is
+			// still unread, which can surface as ECONNRESET on the Unix
+			// socket. Once Exit has been received there is nothing further
+			// to drain, so treat both as end of stream.
+			if exitStatus != nil &&
+				(errors.Is(rerr, io.EOF) || errors.Is(rerr, syscall.ECONNRESET)) {
 				break
 			}
 			return 255, fmt.Errorf("connection lost: %w", rerr)
