@@ -614,6 +614,7 @@ func TestPrepareExecStrictEnvAndRewrites(t *testing.T) {
 	session := []string{
 		"TERM=xterm-256color",
 		"COLORTERM=truecolor",
+		"VTE_VERSION=8400",
 		"LANG=en_US.UTF-8",
 		"LC_ALL=C.UTF-8",
 		"LC_BAD=bad value",
@@ -652,6 +653,7 @@ func TestPrepareExecStrictEnvAndRewrites(t *testing.T) {
 		"--interactive", "--tty", "--user alice", "--workdir /home/alice",
 		"--env=HOME=/home/alice", "--env=USER=alice", "--env=LOGNAME=alice",
 		"--env=TERM=xterm-256color", "--env=COLORTERM=truecolor",
+		"--env=VTE_VERSION=8400",
 		"--env=LANG=en_US.UTF-8", "--env=LC_ALL=C.UTF-8",
 		"--env=WAYLAND_DISPLAY=/run/user/1000/wayland-0",
 		"--env=DISPLAY=:0", "--env=XAUTHORITY=/run/user/1000/Xauthority",

@@ -22,6 +22,7 @@ var (
 	localeKeyRe    = regexp.MustCompile(`^LC_[A-Za-z0-9_]+$`)
 	sessionValueRe = regexp.MustCompile(`^[A-Za-z0-9._:+-]+$`)
 	sessionIDRe    = regexp.MustCompile(`^[0-9a-f]{32}$`)
+	vteVersionRe   = regexp.MustCompile(`^[0-9]{1,10}$`)
 )
 
 // ValidSessionID reports whether id is a server-generated per-session token.
@@ -129,6 +130,9 @@ func BuildExecEnv(snap profile.Snapshot, sessionEnv []string, xauthAvailable boo
 	}
 	if v, ok := input["COLORTERM"]; ok && validTermValue(v) {
 		out["COLORTERM"] = v
+	}
+	if v, ok := input["VTE_VERSION"]; ok && vteVersionRe.MatchString(v) {
+		out["VTE_VERSION"] = v
 	}
 	// Server-generated only (not in the client protocol allowlist): tags
 	// this container shell session so toolboxd can terminate its container
