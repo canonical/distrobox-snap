@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/canonical/distrobox-snap/internal/containerlock"
 	"github.com/canonical/distrobox-snap/internal/dbusproxy"
 	"github.com/canonical/distrobox-snap/internal/isolated"
 	"github.com/canonical/distrobox-snap/internal/profile"
@@ -715,5 +716,189 @@ func TestDistroboxBackendReconcilesV2ShareChangesPreservingPrivateHome(t *testin
 		if strings.Contains(joined, " rm ") || strings.Contains(joined, " create ") || strings.Contains(joined, " image exists ") {
 			t.Fatalf("unchanged config triggered reconcile command %q", joined)
 		}
+	}
+}
+
+func TestDistroboxBackendReconcileLockProtectsFromProxyScanner(t *testing.T) {
+	env := isolatedTestSnapEnv(t)
+	documents := filepath.Join(env.RealHome, "Documents")
+	if err := os.MkdirAll(documents, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oldProfile := minimalIsolatedProfile()
+	oldProfile.DBus.Mode = profile.DBusModeProxy
+	oldProfile.Home.Shares = []profile.Share{{Source: "Documents", Mode: profile.ShareModeRW}}
+	writeIsolatedConfig(t, env, func(ip *profile.SandboxProfile) { *ip = oldProfile })
+	rt := profile.Runtime{UID: 1000, User: "alice", UserHome: "/home/alice", HostHome: env.RealHome}
+	oldHash, err := isolated.ComputeConfigHash(env.RealHome, profile.ProfileDefault, oldProfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapPath, _ := env.ContainerProfilePath("ubuntu")
+	if err := profile.SaveSnapshot(snapPath, profile.NewSnapshot("ubuntu", "localhost/ubuntu-toolbox:26.04", profile.ProfileDefault, oldProfile, rt, oldHash)); err != nil {
+		t.Fatal(err)
+	}
+	privateHome, _ := env.ContainerHomePath("ubuntu")
+	if err := os.MkdirAll(privateHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	keep := filepath.Join(privateHome, "keep.txt")
+	if err := os.WriteFile(keep, []byte("preserve"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	newProfile := oldProfile
+	newProfile.Home.Shares = []profile.Share{{Source: "Documents", Mode: profile.ShareModeRO}}
+	writeIsolatedConfig(t, env, func(ip *profile.SandboxProfile) { *ip = newProfile })
+
+	runtimeBase := t.TempDir()
+	proxyDir := filepath.Join(runtimeBase, "snap.distrobox", "dbus-proxy", "ubuntu")
+	if err := os.MkdirAll(proxyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	present := true
+	removed := false
+	created := false
+	lockHeldOnRm := false
+	lockHeldOnCreate := false
+	snapshotSurvivedGap := false
+	proxySurvivedCreate := false
+	lockPath, err := env.ContainerLockPath("ubuntu")
+	if err != nil {
+		t.Fatal(err)
+	}
+	probeLock := func() bool {
+		lock, ok, err := containerlock.TryAcquire(lockPath)
+		if err != nil {
+			t.Errorf("probe container lock: %v", err)
+			return false
+		}
+		if ok {
+			_ = lock.Close()
+			return false
+		}
+		return true
+	}
+	proxyMgr, err := dbusproxy.NewManager(dbusproxy.Config{
+		Env:             env,
+		UID:             1000,
+		Binary:          makeBackendFakeProxy(t, false),
+		RuntimeBase:     runtimeBase,
+		ReadyTimeout:    time.Second,
+		StopTimeout:     100 * time.Millisecond,
+		MonitorInterval: -1,
+		ScanInterval:    10 * time.Millisecond,
+		ContainerState: func(string) (bool, bool, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			return present, present, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = proxyMgr.Close() })
+	runner := &fakeRunner{run: func(ctx context.Context, argv []string, commandEnv []string) (server.RunResult, error) {
+		cmd := strings.Join(argv, " ")
+		switch {
+		case cmd == "podman container exists ubuntu":
+			mu.Lock()
+			p := present
+			mu.Unlock()
+			if p {
+				return server.RunResult{ExitCode: 0}, nil
+			}
+			return server.RunResult{ExitCode: 1}, nil
+		case cmd == "podman inspect --type container --format json ubuntu":
+			return inspectLabelsResult(map[string]string{
+				"distrobox.snap.profile":        "default",
+				"distrobox.snap.profile.schema": "2",
+			}), nil
+		case cmd == "podman image exists localhost/ubuntu-toolbox:26.04":
+			return server.RunResult{ExitCode: 0}, nil
+		case cmd == "podman rm -f ubuntu":
+			removed = true
+			mu.Lock()
+			present = false
+			mu.Unlock()
+			lockHeldOnRm = probeLock()
+			// Keep the container absent across several scanner ticks so an
+			// unprotected scanner would delete the snapshot and proxy dir.
+			time.Sleep(120 * time.Millisecond)
+			if _, err := os.Stat(snapPath); err == nil {
+				snapshotSurvivedGap = true
+			}
+			return server.RunResult{ExitCode: 0}, nil
+		case strings.Contains(cmd, " create "):
+			lockHeldOnCreate = probeLock()
+			// Simulate a slow podman create while the container is absent.
+			time.Sleep(120 * time.Millisecond)
+			_, dirErr := os.Stat(proxyDir)
+			proxySurvivedCreate = dirErr == nil
+			created = true
+			mu.Lock()
+			present = true
+			mu.Unlock()
+			if dirErr != nil {
+				return server.RunResult{ExitCode: 125, Stderr: "Error: statfs " + proxyDir + ": no such file or directory"}, nil
+			}
+			return server.RunResult{ExitCode: 0}, nil
+		case cmd == "podman inspect --type container --format {{.State.Status}} ubuntu":
+			return server.RunResult{Stdout: "running\n"}, nil
+		case cmd == "podman logs ubuntu":
+			return server.RunResult{Stdout: "container_setup_done\n"}, nil
+		default:
+			t.Fatalf("unexpected command %q", argv)
+			return server.RunResult{}, nil
+		}
+	}}
+	snapEnv := env
+	b := &server.DistroboxBackend{
+		PodmanBinary:      "podman",
+		SnapEnv:           &snapEnv,
+		ProfileConfigPath: env.ProfileConfigPath(),
+		ProxyManager:      proxyMgr,
+		RuntimeBase:       runtimeBase,
+		WorkDir:           env.RealHome,
+		Runner:            runner,
+		UID:               1000,
+		GID:               1000,
+		SetupPollInterval: 1,
+	}
+	if _, err := b.CommandWithEnv("ubuntu", []string{"HOME=" + env.RealHome, "TERM=xterm"}); err != nil {
+		t.Fatalf("reconcile with scanner: %v", err)
+	}
+	if !removed || !created || !snapshotSurvivedGap || !proxySurvivedCreate {
+		t.Fatalf("reconcile race test state: removed=%v created=%v snapshotSurvivedGap=%v proxySurvivedCreate=%v", removed, created, snapshotSurvivedGap, proxySurvivedCreate)
+	}
+	if !lockHeldOnRm || !lockHeldOnCreate {
+		t.Fatalf("container lock not held across reconcile: rm=%v create=%v", lockHeldOnRm, lockHeldOnCreate)
+	}
+	if data, err := os.ReadFile(keep); err != nil || string(data) != "preserve" {
+		t.Fatalf("private home not preserved: %q, %v", data, err)
+	}
+	updated, err := profile.LoadSnapshot(snapPath, "ubuntu", env.RealHome)
+	if err != nil {
+		t.Fatalf("updated snapshot: %v", err)
+	}
+	if updated.ConfigHash == "" || updated.ConfigHash == oldHash || updated.Sandbox == nil || updated.Sandbox.Home.Shares[0].Mode != profile.ShareModeRO {
+		t.Fatalf("updated snapshot = %+v", updated)
+	}
+	// After the lock is released, a truly removed container is still cleaned
+	// by the scanner.
+	mu.Lock()
+	present = false
+	mu.Unlock()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		_, snapErr := os.Stat(snapPath)
+		_, dirErr := os.Stat(proxyDir)
+		if os.IsNotExist(snapErr) && os.IsNotExist(dirErr) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("scanner cleanup after reconcile/unlock incomplete: snapshot=%v proxyDir=%v", snapErr, dirErr)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }

@@ -344,7 +344,7 @@ func TestPlanReconcileNeverRecreatesLegacyOrUnchanged(t *testing.T) {
 	}
 }
 
-func TestCreatorMigratedLegacyShareTargetSurvivesSnapshotReload(t *testing.T) {
+func TestCreatorRejectsLegacyShareTarget(t *testing.T) {
 	root := shortTempDir(t)
 	env := testCreateEnv(t, root)
 	if err := os.MkdirAll(filepath.Join(env.RealHome, "work"), 0o755); err != nil {
@@ -362,20 +362,37 @@ func TestCreatorMigratedLegacyShareTargetSurvivesSnapshotReload(t *testing.T) {
 		Env: env, Podman: "/snap/distrobox/x1/bin/podman", BaseEnv: []string{"DISTROBOX_SNAP_APP=distrobox"},
 		Runner: runner, UID: 1000, GID: 1000, HostRoot: filepath.Join(root, "host"),
 	}
-	if err := c.CreateWithEffectiveProfile(context.Background(), CreateOptions{Container: "ubuntu", Image: "img:1"}, profile.ProfileStrict, p); err != nil {
-		t.Fatal(err)
+	err := c.CreateWithEffectiveProfile(context.Background(), CreateOptions{Container: "ubuntu", Image: "img:1"}, profile.ProfileStrict, p)
+	if err == nil || !strings.Contains(err.Error(), "legacy") || !strings.Contains(err.Error(), "path-preserving") {
+		t.Fatalf("legacy share create error = %v", err)
 	}
-	joined := strings.Join(runner.calls[0].argv, " ")
-	if !strings.Contains(joined, "--volume "+filepath.Join(env.RealHome, "work")+":/work:ro,rprivate") {
-		t.Fatalf("legacy migrated target not mounted: %s", joined)
+	if len(runner.calls) != 0 {
+		t.Fatalf("podman ran for legacy share create: %v", runner.calls)
 	}
 	snapPath, _ := env.ContainerProfilePath("ubuntu")
-	snap, err := profile.LoadSnapshot(snapPath, "ubuntu", env.RealHome)
-	if err != nil {
-		t.Fatalf("reload snapshot with legacy target: %v", err)
+	if _, err := os.Stat(snapPath); !os.IsNotExist(err) {
+		t.Fatalf("snapshot written for rejected legacy share: %v", err)
 	}
-	got, err := ContainerWorkDir(filepath.Join(env.RealHome, "work"), snap, env, "ubuntu")
+}
+
+func TestContainerWorkDirFromV1SnapshotLegacyTarget(t *testing.T) {
+	root := shortTempDir(t)
+	env := testCreateEnv(t, root)
+	work := filepath.Join(env.RealHome, "work")
+	if err := os.MkdirAll(work, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(env.UserCommon, "v1-snapshot.json")
+	content := `{"version":1,"container":"ubuntu","profile":"isolated","image":"img:1","isolated":{"network":"pasta","home":{"mode":"isolated","shares":[{"source":"` + work + `","target":"/work","read_only":true}]},"display":{"wayland":true,"x11":false},"audio":{"pipewire":true,"pulse":true},"devices":{"gpu":true},"dbus":{"mode":"none","allow":[],"own":[]},"extra_volumes":[]},"runtime":{"uid":1000,"user":"alice","user_home":"/home/alice","host_home":"` + env.RealHome + `"}}`
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := profile.LoadSnapshot(path, "ubuntu", env.RealHome)
+	if err != nil {
+		t.Fatalf("load v1 snapshot: %v", err)
+	}
+	got, err := ContainerWorkDir(work, snap, env, "ubuntu")
 	if err != nil || got != "/work" {
-		t.Fatalf("legacy workdir = %q, %v", got, err)
+		t.Fatalf("v1 legacy workdir = %q, %v", got, err)
 	}
 }

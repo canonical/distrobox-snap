@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/canonical/distrobox-snap/internal/containerlock"
 	"github.com/canonical/distrobox-snap/internal/profile"
 	"github.com/canonical/distrobox-snap/internal/protocol"
 	"github.com/canonical/distrobox-snap/internal/snapenv"
@@ -644,7 +645,8 @@ func (m *Manager) Stop(container string) {
 }
 
 // Remove stops the proxy for container and removes its socket and directory.
-// It is used when a container is removed or found missing.
+// It is used when a container is removed or found missing; callers that race
+// with create/reconcile hold the shared container lock first.
 func (m *Manager) Remove(container string) {
 	if err := protocol.ValidateContainerName(container); err != nil {
 		return
@@ -731,6 +733,22 @@ func (m *Manager) monitor(container string, slot *slot, gen uint64, stop <-chan 
 			if exists {
 				continue
 			}
+			lock, ok := m.tryLockContainer(container)
+			if !ok {
+				// Create/reconcile holds the per-container lock across the
+				// temporary absence; recheck on the next tick.
+				continue
+			}
+			exists, _, err = m.containerState(container)
+			if err != nil {
+				releaseContainerLock(lock)
+				m.logger.Printf("dbus-proxy[%s] container state check: %v", container, err)
+				continue
+			}
+			if exists {
+				releaseContainerLock(lock)
+				continue
+			}
 			m.mu.Lock()
 			current := m.slots[container] == slot && slot.generation == gen && !slot.stopping
 			if current {
@@ -738,6 +756,7 @@ func (m *Manager) monitor(container string, slot *slot, gen uint64, stop <-chan 
 				m.stopSlotLocked(slot, true)
 			}
 			m.mu.Unlock()
+			releaseContainerLock(lock)
 			if current {
 				m.logger.Printf("dbus-proxy[%s] container removed; proxy stopped", container)
 			}
@@ -819,11 +838,45 @@ func (m *Manager) scanLoop(stop <-chan struct{}, done chan<- struct{}) {
 	}
 }
 
+// tryLockContainer attempts to take the shared per-container operation lock
+// without blocking. It returns ok=false while a create/reconcile holds the
+// lock so the caller leaves the container's proxy dir and snapshot untouched.
+func (m *Manager) tryLockContainer(container string) (*containerlock.Lock, bool) {
+	if m.env.UserCommon == "" {
+		// No shared snap user-common location configured (for example
+		// minimal unit-test managers): keep single-process behavior.
+		return nil, true
+	}
+	lockPath, err := m.env.ContainerLockPath(container)
+	if err != nil {
+		m.logger.Printf("dbus-proxy[%s] container lock: %v", container, err)
+		return nil, false
+	}
+	lock, ok, err := containerlock.TryAcquire(lockPath)
+	if err != nil {
+		m.logger.Printf("dbus-proxy[%s] container lock: %v", container, err)
+		return nil, false
+	}
+	if !ok {
+		return nil, false
+	}
+	return lock, true
+}
+
+func releaseContainerLock(lock *containerlock.Lock) {
+	if lock != nil {
+		_ = lock.Close()
+	}
+}
+
 // scanOnce reconciles isolated container snapshots and proxy directories:
 // existing isolated containers with dbus.mode=proxy get a managed proxy,
 // mode=none containers have proxy state removed, and snapshots/proxy dirs
 // for removed containers are cleaned up. It never removes a proxy for a
-// container that still exists.
+// container that still exists. Per-container scan work takes the shared
+// operation lock non-blockingly and skips containers being created or
+// reconciled (rm -f + recreate) so their snapshot and proxy dir survive the
+// temporary absence.
 func (m *Manager) scanOnce() {
 	if m.containerState == nil {
 		return
@@ -849,38 +902,7 @@ func (m *Manager) scanOnce() {
 				continue
 			}
 			processed[container] = true
-			snapPath := filepath.Join(containersDir, container, "profile.json")
-			snap, err := profile.LoadSnapshot(snapPath, container, m.env.RealHome)
-			if err != nil {
-				exists, _, stateErr := m.containerState(container)
-				if stateErr == nil && !exists {
-					m.Remove(container)
-					_ = os.RemoveAll(filepath.Join(containersDir, container))
-					continue
-				}
-				m.logger.Printf("dbus-proxy scan: load snapshot %s: %v", snapPath, err)
-				continue
-			}
-			exists, _, stateErr := m.containerState(container)
-			if stateErr != nil {
-				m.logger.Printf("dbus-proxy scan: container %q state: %v", container, stateErr)
-				continue
-			}
-			if !exists {
-				m.Remove(container)
-				_ = os.RemoveAll(filepath.Join(containersDir, container))
-				continue
-			}
-			if profile.IsSandboxProfile(snap.Profile) && snap.Sandbox != nil &&
-				snap.Sandbox.DBus.Mode == profile.DBusModeProxy {
-				if _, err := m.Ensure(ctx, container, snap.Sandbox.DBus); err != nil {
-					m.logger.Printf("dbus-proxy scan: ensure %q: %v", container, err)
-				}
-			} else if profile.IsSandboxProfile(snap.Profile) {
-				// dbus.mode=none (or no proxy policy): remove any proxy
-				// state. Snapshot says the container has no proxy mount.
-				m.Remove(container)
-			}
+			m.scanContainer(ctx, containersDir, container)
 		}
 	} else if !os.IsNotExist(err) {
 		m.logger.Printf("dbus-proxy scan: read containers dir %s: %v", containersDir, err)
@@ -897,14 +919,56 @@ func (m *Manager) scanOnce() {
 			if protocol.ValidateContainerName(container) != nil || processed[container] {
 				continue
 			}
-			exists, _, stateErr := m.containerState(container)
-			if stateErr != nil {
+			lock, ok := m.tryLockContainer(container)
+			if !ok {
 				continue
 			}
-			if !exists {
+			exists, _, stateErr := m.containerState(container)
+			if stateErr == nil && !exists {
 				m.Remove(container)
 				_ = os.RemoveAll(filepath.Join(containersDir, container))
 			}
+			releaseContainerLock(lock)
 		}
+	}
+}
+
+func (m *Manager) scanContainer(ctx context.Context, containersDir, container string) {
+	lock, ok := m.tryLockContainer(container)
+	if !ok {
+		return
+	}
+	defer releaseContainerLock(lock)
+	snapPath := filepath.Join(containersDir, container, "profile.json")
+	snap, err := profile.LoadSnapshot(snapPath, container, m.env.RealHome)
+	if err != nil {
+		exists, _, stateErr := m.containerState(container)
+		if stateErr == nil && !exists {
+			m.Remove(container)
+			_ = os.RemoveAll(filepath.Join(containersDir, container))
+			return
+		}
+		m.logger.Printf("dbus-proxy scan: load snapshot %s: %v", snapPath, err)
+		return
+	}
+	exists, _, stateErr := m.containerState(container)
+	if stateErr != nil {
+		m.logger.Printf("dbus-proxy scan: container %q state: %v", container, stateErr)
+		return
+	}
+	if !exists {
+		m.Remove(container)
+		_ = os.RemoveAll(filepath.Join(containersDir, container))
+		return
+	}
+	if profile.IsSandboxProfile(snap.Profile) && snap.Sandbox != nil &&
+		snap.Sandbox.DBus.Mode == profile.DBusModeProxy {
+		if _, err := m.Ensure(ctx, container, snap.Sandbox.DBus); err != nil {
+			m.logger.Printf("dbus-proxy scan: ensure %q: %v", container, err)
+		}
+	} else if profile.IsSandboxProfile(snap.Profile) {
+		// dbus.mode=none (or no proxy policy): remove any proxy
+		// state. Snapshot says the container has no proxy mount.
+		m.Remove(container)
 	}
 }

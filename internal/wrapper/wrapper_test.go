@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/canonical/distrobox-snap/internal/containerlock"
 	"github.com/canonical/distrobox-snap/internal/isolated"
 	"github.com/canonical/distrobox-snap/internal/profile"
 	"github.com/canonical/distrobox-snap/internal/snapenv"
@@ -172,6 +173,44 @@ func TestPlanCreateSelectsProfile(t *testing.T) {
 	}
 }
 
+func TestPlanCreateHelpForSandboxProfiles(t *testing.T) {
+	cfg := profile.Default()
+	cases := []struct {
+		args        []string
+		wantProfile string
+	}{
+		{[]string{"--help"}, profile.ProfileDefault},
+		{[]string{"-h"}, profile.ProfileDefault},
+		{[]string{"--profile", "strict", "--help"}, profile.ProfileStrict},
+		{[]string{"--profile=default", "-h"}, profile.ProfileDefault},
+	}
+	for _, tc := range cases {
+		plan, err := wrapper.PlanCreate(tc.args, cfg)
+		if err != nil {
+			t.Fatalf("PlanCreate(%v): %v", tc.args, err)
+		}
+		if !plan.Help || plan.Profile != tc.wantProfile || plan.Isolated != nil || plan.Classic != nil {
+			t.Fatalf("PlanCreate(%v) = %+v, want help for %s", tc.args, plan, tc.wantProfile)
+		}
+	}
+	text := wrapper.CreateHelpText()
+	for _, want := range []string{
+		"Usage: distrobox create", "--name", "--image", "--profile", "default", "strict", "classic", "--help", "Full upstream Distrobox create options require --profile classic.",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("CreateHelpText missing %q:\n%s", want, text)
+		}
+	}
+	// Classic create help stays on the upstream path unchanged.
+	plan, err := wrapper.PlanCreate([]string{"--profile", "classic", "--help"}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.Help || plan.Profile != profile.ProfileClassic || len(plan.Classic) == 0 {
+		t.Fatalf("classic help plan = %+v, want upstream classic args", plan)
+	}
+}
+
 type fakeRunner struct {
 	calls []struct {
 		argv []string
@@ -240,6 +279,17 @@ func TestRunIsolatedCreateUsesSharedCreator(t *testing.T) {
 		case len(argv) >= 3 && argv[1] == "image" && argv[2] == "exists":
 			return isolated.RunResult{ExitCode: 0}
 		case len(argv) >= 2 && argv[1] == "create":
+			lockPath, err := env.ContainerLockPath("devbox")
+			if err != nil {
+				t.Fatal(err)
+			}
+			lock, ok, err := containerlock.TryAcquire(lockPath)
+			if err != nil || ok {
+				t.Errorf("container lock not held during isolated create: ok=%v err=%v", ok, err)
+				if ok {
+					_ = lock.Close()
+				}
+			}
 			return isolated.RunResult{}
 		default:
 			t.Fatalf("unexpected command %v", argv)
@@ -499,6 +549,21 @@ func TestReconcileForEnterRecreatesChangedV2SharesAndSkipsLegacyLabels(t *testin
 	newProfile.Home.Shares = []profile.Share{{Source: "Documents", Mode: profile.ShareModeRO}}
 	cfg.Default = newProfile
 	writeProfileConfig(t, env, cfg)
+	lockPath, err := env.ContainerLockPath("box")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertContainerLocked := func(stage string) {
+		lock, ok, err := containerlock.TryAcquire(lockPath)
+		if err != nil {
+			t.Errorf("probe container lock during %s: %v", stage, err)
+			return
+		}
+		if ok {
+			_ = lock.Close()
+			t.Errorf("container lock not held during %s", stage)
+		}
+	}
 
 	removed, created := false, false
 	runner := &fakeRunner{handle: func(argv []string) isolated.RunResult {
@@ -509,12 +574,14 @@ func TestReconcileForEnterRecreatesChangedV2SharesAndSkipsLegacyLabels(t *testin
 		case cmd == env.PodmanWrapperPath()+" image exists img:1":
 			return isolated.RunResult{}
 		case cmd == env.PodmanWrapperPath()+" rm -f box":
+			assertContainerLocked("rm -f")
 			removed = true
 			return isolated.RunResult{}
 		case !created && strings.HasPrefix(cmd, env.PodmanWrapperPath()+" create "):
 			if !removed {
 				t.Fatalf("create before rm")
 			}
+			assertContainerLocked("create")
 			created = true
 			if !strings.Contains(cmd, "--volume "+documents+":/home/alice/Documents:ro,rprivate") {
 				t.Errorf("recreated argv missing ro share: %s", cmd)
@@ -531,6 +598,11 @@ func TestReconcileForEnterRecreatesChangedV2SharesAndSkipsLegacyLabels(t *testin
 	if !removed || !created {
 		t.Fatalf("reconcile calls removed=%v created=%v", removed, created)
 	}
+	lock, ok, err := containerlock.TryAcquire(lockPath)
+	if err != nil || !ok {
+		t.Fatalf("container lock not released after reconcile: ok=%v err=%v", ok, err)
+	}
+	_ = lock.Close()
 
 	// Legacy isolated label is never auto-recreated, even with a changed hash.
 	legacy := &fakeRunner{handle: func(argv []string) isolated.RunResult {
@@ -543,5 +615,80 @@ func TestReconcileForEnterRecreatesChangedV2SharesAndSkipsLegacyLabels(t *testin
 	}}
 	if err := wrapper.ReconcileForEnter(context.Background(), env, []string{"DISTROBOX_SNAP_APP=distrobox", "HOME=" + env.RealHome}, "box", legacy); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestReconcileForEnterReleasesLockAndKeepsSnapshotOnFailure(t *testing.T) {
+	env := wrapperTestEnv(t)
+	documents := filepath.Join(env.RealHome, "Documents")
+	if err := os.MkdirAll(documents, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oldProfile := profile.DefaultStrict()
+	oldProfile.Devices.GPU = false
+	oldProfile.Display.Wayland = false
+	oldProfile.Audio.PipeWire = false
+	oldProfile.Audio.Pulse = false
+	oldProfile.DBus.Mode = profile.DBusModeNone
+	oldProfile.Home.Shares = []profile.Share{{Source: "Documents", Mode: profile.ShareModeRW}}
+	cfg := profile.Default()
+	cfg.Default = oldProfile
+	writeProfileConfig(t, env, cfg)
+	rt := profile.Runtime{UID: 1000, User: "alice", UserHome: "/home/alice", HostHome: env.RealHome}
+	oldHash, err := isolated.ComputeConfigHash(env.RealHome, profile.ProfileDefault, oldProfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapPath, _ := env.ContainerProfilePath("box")
+	if err := profile.SaveSnapshot(snapPath, profile.NewSnapshot("box", "img:1", profile.ProfileDefault, oldProfile, rt, oldHash)); err != nil {
+		t.Fatal(err)
+	}
+	newProfile := oldProfile
+	newProfile.Home.Shares = []profile.Share{{Source: "Documents", Mode: profile.ShareModeRO}}
+	cfg.Default = newProfile
+	writeProfileConfig(t, env, cfg)
+	lockPath, err := env.ContainerLockPath("box")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	runner := &fakeRunner{handle: func(argv []string) isolated.RunResult {
+		cmd := strings.Join(argv, " ")
+		switch {
+		case cmd == env.PodmanWrapperPath()+" inspect --type container --format json box":
+			return isolated.RunResult{Stdout: `[{"Config":{"Labels":{"distrobox.snap.profile":"default","distrobox.snap.profile.schema":"2"}}}]`}
+		case cmd == env.PodmanWrapperPath()+" image exists img:1":
+			return isolated.RunResult{}
+		case cmd == env.PodmanWrapperPath()+" rm -f box":
+			return isolated.RunResult{}
+		case strings.HasPrefix(cmd, env.PodmanWrapperPath()+" create "):
+			// Confirm the lock is held while create fails too.
+			lock, ok, err := containerlock.TryAcquire(lockPath)
+			if err != nil || ok {
+				t.Errorf("container lock not held during failing create: ok=%v err=%v", ok, err)
+				if ok {
+					_ = lock.Close()
+				}
+			}
+			return isolated.RunResult{ExitCode: 1, Stderr: "boom"}
+		default:
+			t.Fatalf("unexpected command %v", argv)
+			return isolated.RunResult{}
+		}
+	}}
+	if err := wrapper.ReconcileForEnter(context.Background(), env, []string{"DISTROBOX_SNAP_APP=distrobox", "HOME=" + env.RealHome}, "box", runner); err == nil || !strings.Contains(err.Error(), "boom") {
+		t.Fatalf("reconcile failure error = %v, want boom", err)
+	}
+	lock, ok, err := containerlock.TryAcquire(lockPath)
+	if err != nil || !ok {
+		t.Fatalf("container lock not released after failed reconcile: ok=%v err=%v", ok, err)
+	}
+	_ = lock.Close()
+	snap, err := profile.LoadSnapshot(snapPath, "box", env.RealHome)
+	if err != nil {
+		t.Fatalf("old snapshot missing after failed recreate: %v", err)
+	}
+	if snap.ConfigHash != oldHash || snap.Sandbox == nil || snap.Sandbox.Home.Shares[0].Mode != profile.ShareModeRW {
+		t.Fatalf("snapshot changed on failed recreate: %+v", snap)
 	}
 }

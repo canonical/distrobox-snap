@@ -62,6 +62,10 @@ func run() error {
 		if err != nil {
 			return err
 		}
+		if plan.Help {
+			fmt.Print(wrapper.CreateHelpText())
+			return nil
+		}
 		if profile.IsSandboxProfile(plan.Profile) {
 			return wrapper.RunIsolatedCreate(context.Background(), env, os.Environ(), *plan.Isolated, nil)
 		}

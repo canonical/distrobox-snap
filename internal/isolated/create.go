@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/canonical/distrobox-snap/internal/containerlock"
 	"github.com/canonical/distrobox-snap/internal/profile"
 	"github.com/canonical/distrobox-snap/internal/protocol"
 	"github.com/canonical/distrobox-snap/internal/snapenv"
@@ -297,6 +298,9 @@ func BuildCreateArgs(spec CreateSpec) ([]string, error) {
 	seenShareTargets := map[string]bool{}
 	seenShareSources := map[string]bool{}
 	for _, s := range shares {
+		if s.Legacy {
+			return nil, fmt.Errorf("isolated create: legacy v1 share target %q for source %q cannot be used in a new schema v2 container", s.Target, s.Source)
+		}
 		if s.Source == "" || s.Target == "" || !filepath.IsAbs(s.Source) || !filepath.IsAbs(s.Target) ||
 			strings.ContainsAny(s.Source+s.Target, "\x00\r\n") {
 			return nil, fmt.Errorf("isolated create: invalid share %+v", s)
@@ -348,6 +352,11 @@ type Creator struct {
 	RuntimeBase string // override /run/user/<uid> in tests for the D-Bus proxy dir
 	Timeout     time.Duration
 	Logger      func(format string, args ...any)
+	// ContainerLockHeld means the caller already holds the per-container
+	// operation lock (Env.ContainerLockPath(container)), for example across
+	// podman rm -f and recreate during reconciliation. Standalone callers
+	// leave it false so Create* acquires the lock itself.
+	ContainerLockHeld bool
 }
 
 func (c *Creator) loggerf(format string, args ...any) {
@@ -471,33 +480,24 @@ func validateRelativePlaceholder(rel string) error {
 	return nil
 }
 
-// Create creates the container, prepares its private home/runtime directories
-// and writes the per-container profile snapshot.
+// Create creates the container using the built-in defaults matching
+// opts.Profile (default when unset), prepares its private home/runtime
+// directories and writes the per-container profile snapshot.
 func (c *Creator) Create(ctx context.Context, opts CreateOptions) error {
-	if err := c.Env.Validate(); err != nil {
-		return err
+	kind := profile.NormalizeProfileName(opts.Profile)
+	if kind == "" {
+		kind = profile.ProfileDefault
 	}
-	if err := protocol.ValidateContainerName(opts.Container); err != nil {
-		return err
+	var defaults profile.SandboxProfile
+	switch kind {
+	case profile.ProfileDefault:
+		defaults = profile.DefaultDefault()
+	case profile.ProfileStrict:
+		defaults = profile.DefaultStrict()
+	default:
+		return fmt.Errorf("invalid sandbox profile %q (want default or strict)", opts.Profile)
 	}
-	if err := validateImage(opts.Image); err != nil {
-		return err
-	}
-	sessionEnv := opts.SessionEnv
-	if len(sessionEnv) == 0 {
-		sessionEnv = c.BaseEnv
-	}
-	user, err := ResolveUser(c.Env, sessionEnv, c.UID, c.GID)
-	if err != nil {
-		return err
-	}
-	// Create uses the built-in default profile defaults; callers that load
-	// the user profile config use CreateWithEffectiveProfile.
-	kind := profile.ProfileDefault
-	if opts.Profile != "" {
-		kind = profile.NormalizeProfileName(opts.Profile)
-	}
-	return c.createWithProfile(ctx, opts, user, sessionEnv, kind, profile.DefaultDefault())
+	return c.CreateWithEffectiveProfile(ctx, opts, kind, defaults)
 }
 
 // CreateWithProfile creates a container using an explicit effective sandbox
@@ -511,7 +511,9 @@ func (c *Creator) CreateWithProfile(ctx context.Context, opts CreateOptions, p p
 }
 
 // CreateWithEffectiveProfile creates a container using an explicit effective
-// schema v2 sandbox profile (default or strict).
+// schema v2 sandbox profile (default or strict). Unless ContainerLockHeld is
+// set it acquires the per-container operation lock around creation and
+// snapshot writing, which the D-Bus proxy scanner and reconcile code share.
 func (c *Creator) CreateWithEffectiveProfile(ctx context.Context, opts CreateOptions, kind string, p profile.IsolatedProfile) error {
 	if err := c.Env.Validate(); err != nil {
 		return err
@@ -533,6 +535,17 @@ func (c *Creator) CreateWithEffectiveProfile(ctx context.Context, opts CreateOpt
 	user, err := ResolveUser(c.Env, sessionEnv, c.UID, c.GID)
 	if err != nil {
 		return err
+	}
+	if !c.ContainerLockHeld {
+		lockPath, err := c.Env.ContainerLockPath(opts.Container)
+		if err != nil {
+			return fmt.Errorf("lock container %q: %w", opts.Container, err)
+		}
+		lock, err := containerlock.Acquire(lockPath)
+		if err != nil {
+			return fmt.Errorf("lock container %q: %w", opts.Container, err)
+		}
+		defer func() { _ = lock.Close() }()
 	}
 	return c.createWithProfile(ctx, opts, user, sessionEnv, kind, p)
 }
@@ -564,6 +577,9 @@ func (c *Creator) createWithProfile(ctx context.Context, opts CreateOptions, use
 	}
 	activeShares := make([]profile.ResolvedShare, 0, len(resolvedShares))
 	for _, share := range resolvedShares {
+		if share.Legacy {
+			return fmt.Errorf("legacy v1 share target %q for source %q cannot be used in a new schema v2 container; update the profile to a path-preserving target", share.Target, share.Source)
+		}
 		if strings.HasPrefix(share.Target, user.Home+"/") {
 			rel := strings.TrimPrefix(share.Target, user.Home+"/")
 			if err := ensurePrivateSubdir(isolatedHome, rel); err != nil {

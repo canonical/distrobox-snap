@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/canonical/distrobox-snap/internal/containerlock"
 	"github.com/canonical/distrobox-snap/internal/profile"
 	"github.com/canonical/distrobox-snap/internal/snapenv"
 )
@@ -696,6 +697,139 @@ func TestManagerScannerRemovesProxyForModeNoneButKeepsSnapshot(t *testing.T) {
 	}
 	if _, err := os.Stat(snapPath); err != nil {
 		t.Fatalf("scanner removed mode=none snapshot: %v", err)
+	}
+}
+
+func TestManagerScannerSkipsLockedReconcileContainer(t *testing.T) {
+	root := shortTempDir(t)
+	userCommon := filepath.Join(root, "common")
+	env := snapenv.Env{
+		SnapName: "distrobox", Instance: "distrobox", SnapRoot: "/snap/distrobox/x1",
+		UserCommon: userCommon, RealHome: root,
+	}
+	p := profile.DefaultIsolated()
+	p.Devices.GPU = false
+	p.Display.Wayland = false
+	p.Audio.PipeWire = false
+	p.Audio.Pulse = false
+	p.DBus.Mode = profile.DBusModeProxy
+	rt := profile.Runtime{UID: 1000, User: "alice", UserHome: "/home/alice", HostHome: root}
+	snapPath := filepath.Join(userCommon, "containers", "box", "profile.json")
+	if err := profile.SaveSnapshot(snapPath, profile.NewIsolatedSnapshot("box", "img:1", p, rt)); err != nil {
+		t.Fatal(err)
+	}
+	runtimeBase := filepath.Join(root, "rt")
+	proxyDir := filepath.Join(runtimeBase, "snap.distrobox", "dbus-proxy", "box")
+	if err := os.MkdirAll(proxyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := filepath.Join(proxyDir, "sentinel")
+	if err := os.WriteFile(sentinel, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m, err := NewManager(Config{
+		Env: env, UID: 1000, Binary: makeFakeProxy(t, "normal", filepath.Join(root, "args.log"), ""),
+		RuntimeBase: runtimeBase, ReadyTimeout: 500 * time.Millisecond,
+		StopTimeout: 300 * time.Millisecond, MonitorInterval: -1, ScanInterval: -1,
+		ContainerState: func(string) (bool, bool, error) { return false, false, nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	lockPath, err := env.ContainerLockPath("box")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock, err := containerlock.Acquire(lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate the rm -f/recreate window: container absent while reconcile
+	// holds the container lock. Scanner must not remove snapshot or proxy dir.
+	for i := 0; i < 3; i++ {
+		m.scanOnce()
+	}
+	if _, err := os.Stat(snapPath); err != nil {
+		t.Fatalf("scanner removed snapshot while reconcile lock held: %v", err)
+	}
+	if data, err := os.ReadFile(sentinel); err != nil || string(data) != "keep" {
+		t.Fatalf("scanner removed proxy dir while reconcile lock held: %q %v", data, err)
+	}
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// Once the lock is released, a truly absent container is still cleaned.
+	m.scanOnce()
+	if _, err := os.Stat(snapPath); !os.IsNotExist(err) {
+		t.Fatalf("scanner did not remove snapshot after lock release: %v", err)
+	}
+	if _, err := os.Stat(proxyDir); !os.IsNotExist(err) {
+		t.Fatalf("scanner did not remove proxy dir after lock release: %v", err)
+	}
+}
+
+func TestManagerMonitorSkipsLockedReconcileContainer(t *testing.T) {
+	root := shortTempDir(t)
+	userCommon := filepath.Join(root, "common")
+	env := snapenv.Env{
+		SnapName: "distrobox", Instance: "distrobox", SnapRoot: "/snap/distrobox/x1",
+		UserCommon: userCommon, RealHome: root,
+	}
+	runtimeBase := filepath.Join(root, "rt")
+	var exists atomic.Bool
+	exists.Store(true)
+	m, err := NewManager(Config{
+		Env: env, UID: 1000, Binary: makeFakeProxy(t, "normal", filepath.Join(root, "args.log"), ""),
+		RuntimeBase: runtimeBase, ReadyTimeout: 500 * time.Millisecond,
+		StopTimeout: 300 * time.Millisecond, MonitorInterval: 20 * time.Millisecond,
+		ScanInterval: -1,
+		ContainerState: func(string) (bool, bool, error) {
+			return exists.Load(), exists.Load(), nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	p := profile.DefaultIsolated()
+	socket, err := m.Ensure(context.Background(), "box", p.DBus)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Dir(socket)
+	lockPath, err := env.ContainerLockPath("box")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock, err := containerlock.Acquire(lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exists.Store(false)
+	time.Sleep(150 * time.Millisecond)
+	if _, err := os.Stat(dir); err != nil {
+		_ = lock.Close()
+		t.Fatalf("monitor removed proxy dir while reconcile lock held: %v", err)
+	}
+	if _, err := os.Lstat(socket); err != nil {
+		_ = lock.Close()
+		t.Fatalf("monitor stopped proxy while reconcile lock held: %v", err)
+	}
+	if err := lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		_, dirErr := os.Stat(dir)
+		_, sockErr := os.Lstat(socket)
+		if os.IsNotExist(dirErr) && os.IsNotExist(sockErr) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("monitor did not clean removed container after lock release: dir=%v socket=%v", dirErr, sockErr)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }
 

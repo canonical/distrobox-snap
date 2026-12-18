@@ -52,16 +52,22 @@ auto-creating the default container.
   v1 migration (`isolated` -> `strict`), directory-share validation,
   canonicalization and deterministic ordering, and atomic per-container
   snapshots (`containers/<name>/profile.json`, v2 with legacy v1 load).
+  Schema v2 rejects the share `legacy` key and non-path-preserving
+  targets; legacy targets exist only in memory for v1 files, and loaded
+  v2 snapshots normalize missing defaults (such as `shm_size`).
 - `internal/isolated` — isolated feature resolver (sockets/devices,
   validated shares), direct `podman create` argv builder, shared creator
   with private-home mountpoint stubs and missing-directory handling,
   config-hash reconciliation planning/recreate, direct `podman exec`
   session preparation (strict env allowlist, private xauth copy) and
-  `podman start`/setup-log waiting.
+  `podman start`/setup-log waiting. Create/reconcile hold the shared
+  per-container operation lock around podman create and snapshot writes.
 - `internal/dbusproxy` — per-container `xdg-dbus-proxy` manager for
   isolated containers: exact argv/flags, pipe readiness wait, stderr
   journal logging, restart on unexpected exit while the container runs,
   container-removal cleanup and stable per-container runtime directories.
+  Scanner and monitor skip containers whose shared operation lock is
+  held by create/reconcile.
 - `internal/wrapper` — CLI parser/interception for `distrobox create`
   (`--profile default|strict|classic`, legacy `isolated` alias for
   `strict`, unsupported-flag rejection with classic guidance) and
@@ -412,10 +418,11 @@ one). Per-container effective settings and resolved runtime feature state
 are snapshotted at `$SNAP_USER_COMMON/containers/<name>/profile.json`
 (schema v2; legacy v1 snapshots with `profile: isolated` and an
 `isolated` block are read and treated as strict/direct-sandbox without
-ever being auto-recreated). Private homes and runtime directories use
-`$SNAP_USER_COMMON/homes/<slug>` and `runtime/<slug>`, where `<slug>` is
-a lowercase, hash-suffixed collision-safe path component derived from
-the container name.
+ever being auto-recreated; loaded v2 snapshots fill missing defaults
+such as `shm_size` during validation). Private homes and runtime
+directories use `$SNAP_USER_COMMON/homes/<slug>` and `runtime/<slug>`,
+where `<slug>` is a lowercase, hash-suffixed collision-safe path
+component derived from the container name.
 
 ```json
 {
@@ -503,11 +510,16 @@ Defaults, shares and validation:
   `isolated` section, `default_profile: "isolated"`) are accepted and
   migrated in memory: old `isolated` maps to `strict`, old
   `default_profile: isolated` maps to `strict`, validated v1 explicit
-  home/extra shares are preserved (including validated v1 targets as
-  explicit legacy mounts), and unsupported v1 constructs (for example
-  `home.mode: "host"` in non-classic) are rejected clearly rather than
-  silently exposing host paths. v1 config files are not rewritten
-  automatically.
+  home/extra shares are preserved in memory (including validated v1
+  targets as explicit legacy mounts, which must still pass the v1
+  safe-target reserved-path/traversal checks), and unsupported v1
+  constructs (for example `home.mode: "host"` in non-classic) are
+  rejected clearly rather than silently exposing host paths. v1 config
+  files are not rewritten automatically. Schema v2 JSON rejects the
+  share `"legacy"` key and any non-path-preserving target; v1-migrated
+  legacy targets are never serialized or honored in schema v2
+  configs/snapshots (and cannot create new schema v2 containers), while
+  existing v1 snapshots still load in memory for their containers.
 - `default` starts with the eight visible home folders above in that
   deterministic order, all `mode: "rw"`; `strict` starts with
   `home.shares: []` (zero automatic host folders). Edit a folder's
@@ -517,7 +529,8 @@ Defaults, shares and validation:
   private-home stub remains).
 - Each `home.shares` entry is `{"source": "...", "mode": "ro"|"rw"}`
   (an optional `target` is accepted only when it exactly matches the
-  derived path-preserving target). `source` may be a clean relative path
+  derived path-preserving target; the v1 migration marker `"legacy"` is
+  unknown and rejected in schema v2 with no bypass). `source` may be a clean relative path
   under the real home (`"Documents"`, `"Photos/Trips"`) or an existing
   clean absolute host path under the canonical real home
   (`"/home/alice/Documents"`); existing sources are canonicalized.
@@ -616,7 +629,16 @@ Defaults, shares and validation:
   with `mode=proxy` get a managed proxy even when created through the
   CLI, `mode=none` has any proxy state removed, and snapshots plus proxy
   directories for removed containers are deleted promptly without
-  removing a proxy for a running container. `toolboxd` also restarts a
+  removing a proxy for a running container. Create/reconcile and the
+  scanner/monitor coordinate through a shared per-container flock at
+  `$SNAP_USER_COMMON/locks/<container>.lock` (a stable path outside
+  `containers/<name>` so snapshot directory cleanup never unlinks the
+  locked inode): create/reconcile and `podman rm -f` + recreate hold it
+  exclusively across the temporary container absence, while the scanner
+  and monitor try-lock non-blockingly and skip locked containers. Locks
+  are kernel flocks released automatically when a holder exits or
+  crashes; once free, the scanner still cleans snapshots and proxy
+  directories for truly removed containers. `toolboxd` also restarts a
   proxy on unexpected exit while the container runs and stops proxies on
   toolboxd exit while preserving per-container directory inodes. CLI
   `distrobox enter` waits up to 5s for the per-container proxy socket to
@@ -679,10 +701,20 @@ config change, or a missing host directory appearing/disappearing), the
 backend first verifies the recorded image is present locally, runs
 `podman rm -f <container>`, and recreates it with the same name/image and
 new args, preserving the private home directory
-(`$SNAP_USER_COMMON/homes/<slug>`) and its files. The tradeoff is that
-the container rootfs and any packages/files installed inside the
-container are reset to the image (only the private home is preserved);
-the image is never pulled as part of reconciliation. Legacy v1
+(`$SNAP_USER_COMMON/homes/<slug>`) and its files. Reconciliation holds
+the shared per-container lock across the image check, `rm -f`, recreate
+and snapshot update so the D-Bus proxy scanner/monitor cannot delete the
+proxy directory or snapshot while the container is briefly absent; a
+successful recreate writes an updated snapshot and `config_hash`, and a
+failure releases the lock with the old snapshot intact where possible
+so the next attempt or create can recover. The tradeoff is that the
+container rootfs and any packages/files installed inside the container
+are reset to the image (only the private home is preserved); the image
+is never pulled as part of reconciliation. Existing default/strict
+containers keep the profile kind recorded in their snapshot and label
+when `default_profile` changes between `default` and `strict` (the
+matching profile section is used for hash comparison); switching an
+existing container's kind requires manual recreation. Legacy v1
 snapshots, snapshots without a config hash, legacy `isolated`-labeled
 containers, unlabeled/classic containers and unchanged configurations
 are never auto-recreated. Experimental `crun mounts add/remove` is not
@@ -716,7 +748,10 @@ CLI behavior:
   `--profile default|strict|classic` (legacy `--profile isolated` is
   accepted as an alias for `strict`), `--yes/-Y`, `--pull/-p` and
   `--no-entry`; unsupported upstream flags are rejected with a pointer to
-  `--profile classic`.
+  `--profile classic`. `distrobox create --help` / `-h` under the
+  default/strict profiles prints the supported create/profile usage and
+  exits 0 without expanding the accepted flag set (classic help is
+  passed through to upstream).
 - `distrobox create --profile classic` (or
   `default_profile: classic`) removes the profile flag, injects classic
   profile labels through `--additional-flags`, and runs the upstream

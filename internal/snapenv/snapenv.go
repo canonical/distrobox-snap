@@ -181,6 +181,20 @@ func (e Env) ContainerProfilePath(container string) (string, error) {
 	return filepath.Join(dir, "profile.json"), nil
 }
 
+// ContainerLockPath is the stable per-container operation lock shared by
+// create/reconcile and the D-Bus proxy scanner. It lives outside
+// containers/<name> so snapshot directory cleanup never unlinks the locked
+// inode; kernel flock semantics release stale locks when the holder exits.
+func (e Env) ContainerLockPath(container string) (string, error) {
+	if err := protocol.ValidateContainerName(container); err != nil {
+		return "", err
+	}
+	if e.UserCommon == "" || !filepath.IsAbs(e.UserCommon) || strings.ContainsAny(e.UserCommon, "\x00\r\n") {
+		return "", fmt.Errorf("invalid user common path %q", e.UserCommon)
+	}
+	return filepath.Join(e.UserCommon, "locks", container+".lock"), nil
+}
+
 // ContainerHomePath is the private host home directory for an isolated
 // container (mounted at /home/<user>).
 func (e Env) ContainerHomePath(container string) (string, error) {

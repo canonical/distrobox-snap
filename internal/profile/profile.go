@@ -675,8 +675,24 @@ func EnsureConfig(path string) (bool, error) {
 	return true, nil
 }
 
-// Save atomically writes a profile configuration (mode 0600).
+func rejectLegacyShares(shares []Share, label string) error {
+	for i, s := range shares {
+		if s.Legacy {
+			return fmt.Errorf("%s[%d]: legacy v1 share target %q cannot be serialized in schema v2", label, i, s.Target)
+		}
+	}
+	return nil
+}
+
+// Save atomically writes a profile configuration (mode 0600). Schema v2
+// cannot persist v1-migrated non-path-preserving shares.
 func Save(path string, p Profile) error {
+	if err := rejectLegacyShares(p.Default.Home.Shares, "default.home.shares"); err != nil {
+		return err
+	}
+	if err := rejectLegacyShares(p.Strict.Home.Shares, "strict.home.shares"); err != nil {
+		return err
+	}
 	normalize(&p)
 	data, err := json.MarshalIndent(p, "", "  ")
 	if err != nil {

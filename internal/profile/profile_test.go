@@ -1,6 +1,7 @@
 package profile
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -123,6 +124,9 @@ func TestEnsureConfigCreatesDefaultAndLoads(t *testing.T) {
 			t.Errorf("saved default config missing %q:\n%s", want, data)
 		}
 	}
+	if strings.Contains(data, `"legacy"`) {
+		t.Errorf("saved default config contains legacy field:\n%s", data)
+	}
 }
 
 func TestLoadMissingReturnsDefaults(t *testing.T) {
@@ -164,6 +168,11 @@ func TestLoadRejectsUnknownAndInvalid(t *testing.T) {
 		`{"version":2,"default_profile":"default","default":{"home":{"mode":"host"}}}`,
 		`{"version":2,"default_profile":"default","strict":{"home":{"mode":"host"}}}`,
 		`{"version":2,"default_profile":"default","classic":{"isolation":"full"}}`,
+		`{"version":2,"default_profile":"default","strict":{"home":{"shares":[{"source":"Documents","mode":"ro","target":"/work","legacy":true}]}}}`,
+		`{"version":2,"default_profile":"default","strict":{"home":{"shares":[{"source":"Documents","mode":"ro","legacy":true}]}}}`,
+		`{"version":2,"default_profile":"default","strict":{"home":{"shares":[{"source":"Documents","mode":"ro","target":"/work"}]}}}`,
+		`{"version":1,"default_profile":"isolated","isolated":{"home":{"mode":"isolated","shares":[{"source":"Documents","target":"/etc/work"}]}}}`,
+		`{"version":1,"default_profile":"isolated","isolated":{"home":{"mode":"isolated","shares":[{"source":"Documents","target":"/home/alice/../work"}]}}}`,
 		`{"version":1,"default_profile":"isolated","isolated":{"home":{"mode":"host"}}}`,
 		`{"default_profile":"default"}`,
 	}
@@ -250,18 +259,14 @@ func TestLoadV1Migration(t *testing.T) {
 	if len(p.Default.Home.Shares) != 8 || p.DefaultProfile != ProfileStrict {
 		t.Errorf("migrated default section = %+v default_profile=%q", p.Default.Home.Shares, p.DefaultProfile)
 	}
-	// Saving the in-memory v2 migration and reloading preserves validated v1
-	// legacy shares/targets.
+	// A v1-migrated non-path-preserving legacy target is in-memory only and
+	// cannot be persisted as schema v2 JSON.
 	savedPath := filepath.Join(dir, "v1-migrated-v2.json")
-	if err := Save(savedPath, p); err != nil {
-		t.Fatal(err)
+	if err := Save(savedPath, p); err == nil || !strings.Contains(err.Error(), "legacy") {
+		t.Fatalf("Save migrated legacy share = %v, want legacy rejection", err)
 	}
-	reloaded, err := Load(savedPath, home)
-	if err != nil {
-		t.Fatalf("reload migrated v2 config: %v", err)
-	}
-	if len(reloaded.Strict.Home.Shares) != 2 || reloaded.Strict.Home.Shares[0].Target != "/work" || reloaded.Strict.Home.Shares[0].Mode != ShareModeRO {
-		t.Fatalf("reloaded migrated shares = %+v", reloaded.Strict.Home.Shares)
+	if _, err := os.Stat(savedPath); !os.IsNotExist(err) {
+		t.Fatalf("migrated legacy config was written: %v", err)
 	}
 
 	// Classic v1 default_profile maps to classic and still carries old
@@ -290,6 +295,21 @@ func TestLoadV1Migration(t *testing.T) {
 	}
 	if len(ep.Strict.Home.Shares) != 1 || ep.Strict.Home.Shares[0].Target != "/home/alice/extra" {
 		t.Fatalf("migrated extra share = %+v", ep.Strict.Home.Shares)
+	}
+	// Path-preserving v1 migration can be saved as schema v2 and reloaded.
+	preservedPath := filepath.Join(dir, "v1-migrated-preserving-v2.json")
+	if err := Save(preservedPath, ep); err != nil {
+		t.Fatalf("save path-preserving v1 migration: %v", err)
+	}
+	if data := string(mustReadFile(t, preservedPath)); strings.Contains(data, `"legacy"`) {
+		t.Fatalf("saved migrated config serialized legacy field:\n%s", data)
+	}
+	reloaded, err := Load(preservedPath, home)
+	if err != nil {
+		t.Fatalf("reload migrated preserving v2 config: %v", err)
+	}
+	if len(reloaded.Strict.Home.Shares) != 1 || reloaded.Strict.Home.Shares[0].Target != "/home/alice/extra" || reloaded.Strict.Home.Shares[0].Mode != ShareModeRW {
+		t.Fatalf("reloaded migrated sharing = %+v", reloaded.Strict.Home.Shares)
 	}
 
 	// Unsupported v1 host-home mode is rejected clearly.
@@ -779,6 +799,170 @@ func TestLoadSnapshotV1Compatibility(t *testing.T) {
 	}
 	if snap.Runtime == nil || snap.Runtime.User != "alice" || snap.Sandbox.DBus.Mode != DBusModeProxy {
 		t.Fatalf("migrated runtime/dbus = %+v %+v", snap.Runtime, snap.Sandbox.DBus)
+	}
+}
+
+func TestV2RejectsLegacyShareBypass(t *testing.T) {
+	dir := t.TempDir()
+	home := filepath.Join(dir, "home", "alice")
+	documents := filepath.Join(home, "Documents")
+	if err := os.MkdirAll(documents, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeAndLoad := func(content string) (Profile, error) {
+		path := filepath.Join(dir, "config.json")
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return Load(path, home)
+	}
+	for _, tc := range []struct {
+		name    string
+		content string
+		wantErr string
+	}{
+		{
+			"legacy key with mismatched target",
+			`{"version":2,"default_profile":"strict","strict":{"home":{"shares":[{"source":"Documents","mode":"ro","target":"/work","legacy":true}]}}}`,
+			"legacy",
+		},
+		{
+			"legacy key alone",
+			`{"version":2,"default_profile":"strict","strict":{"home":{"shares":[{"source":"Documents","mode":"ro","legacy":true}]}}}`,
+			"legacy",
+		},
+		{
+			"mismatched target without legacy key",
+			`{"version":2,"default_profile":"strict","strict":{"home":{"shares":[{"source":"Documents","mode":"ro","target":"/work"}]}}}`,
+			"preserve",
+		},
+	} {
+		if _, err := writeAndLoad(tc.content); err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+			t.Errorf("%s: Load error = %v, want %q rejection", tc.name, err, tc.wantErr)
+		}
+	}
+	// An explicit target that exactly matches the derived path is valid.
+	ok, err := writeAndLoad(`{"version":2,"default_profile":"strict","strict":{"home":{"shares":[{"source":"Documents","mode":"ro","target":"/home/alice/Documents"}]}}}`)
+	if err != nil {
+		t.Fatalf("path-preserving explicit target rejected: %v", err)
+	}
+	if len(ok.Strict.Home.Shares) != 1 || ok.Strict.Home.Shares[0].Target != "/home/alice/Documents" || ok.Strict.Home.Shares[0].Legacy {
+		t.Fatalf("loaded path-preserving share = %+v", ok.Strict.Home.Shares)
+	}
+	// Legacy is in-memory only and never serialized.
+	data, err := json.Marshal(Share{Source: "Documents", Mode: ShareModeRO, Target: "/work", Legacy: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "legacy") {
+		t.Fatalf("Share JSON serialized legacy: %s", data)
+	}
+	defaultData, err := json.Marshal(Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(defaultData), `"legacy"`) {
+		t.Fatalf("default profile JSON contains legacy: %s", defaultData)
+	}
+}
+
+func TestLoadSnapshotV2NormalizesDefaultsAndRejectsLegacy(t *testing.T) {
+	dir := t.TempDir()
+	home := filepath.Join(dir, "home", "alice")
+	documents := filepath.Join(home, "Documents")
+	if err := os.MkdirAll(documents, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runtimeJSON := `{"uid":1000,"user":"alice","user_home":"/home/alice"}`
+	// Missing shm_size, dbus allow/own and nil home.shares are normalized on
+	// load and exposed to the caller.
+	raw := `{
+  "version": 2,
+  "container": "ubuntu",
+  "profile": "strict",
+  "image": "img:1",
+  "sandbox": {
+    "network": "pasta",
+    "home": {"mode": "isolated"},
+    "display": {"wayland": true, "x11": false},
+    "audio": {"pipewire": true, "pulse": true},
+    "devices": {"gpu": true},
+    "dbus": {"mode": "proxy"},
+    "ssh_agent": {"enabled": false},
+    "privileged": false
+  },
+  "runtime": ` + runtimeJSON + `,
+  "config_hash": "hash"
+}`
+	path := filepath.Join(dir, "v2.json")
+	if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := LoadSnapshot(path, "ubuntu", home)
+	if err != nil {
+		t.Fatalf("LoadSnapshot normalized snapshot: %v", err)
+	}
+	if snap.Sandbox == nil {
+		t.Fatal("normalized snapshot has nil sandbox")
+	}
+	if snap.Sandbox.ShmSize != DefaultShmSize {
+		t.Errorf("loaded snapshot shm_size = %q, want %q", snap.Sandbox.ShmSize, DefaultShmSize)
+	}
+	if len(snap.Sandbox.DBus.Allow) != len(DefaultDBusTalkAllowlist()) || snap.Sandbox.DBus.Own == nil || snap.Sandbox.Home.Shares == nil {
+		t.Errorf("loaded snapshot defaults not normalized: dbus=%+v shares=%#v", snap.Sandbox.DBus, snap.Sandbox.Home.Shares)
+	}
+	// Direct Validate normalizes the receiver in place too.
+	direct := snap
+	direct.Sandbox = &SandboxProfile{
+		Network: NetworkPasta,
+		Home:    HomeProfile{Mode: HomeModeIsolated},
+		DBus:    DBusProfile{Mode: DBusModeProxy},
+	}
+	if err := direct.Validate("ubuntu", home); err != nil {
+		t.Fatalf("Validate normalized direct snapshot: %v", err)
+	}
+	if direct.Sandbox.ShmSize != DefaultShmSize || len(direct.Sandbox.DBus.Allow) == 0 || direct.Sandbox.Home.Shares == nil {
+		t.Errorf("direct Validate did not normalize sandbox: %+v", direct.Sandbox)
+	}
+
+	// Schema v2 snapshots reject the legacy key and non-path-preserving targets.
+	for _, bad := range []string{
+		`{"version":2,"container":"ubuntu","profile":"strict","sandbox":{"network":"pasta","shm_size":"512m","home":{"mode":"isolated","shares":[{"source":"Documents","mode":"ro","target":"/work","legacy":true}]},"display":{"wayland":true},"audio":{"pipewire":true,"pulse":true},"devices":{"gpu":true},"dbus":{"mode":"proxy"},"ssh_agent":{"enabled":false}},"runtime":` + runtimeJSON + `}`,
+		`{"version":2,"container":"ubuntu","profile":"strict","sandbox":{"network":"pasta","shm_size":"512m","home":{"mode":"isolated","shares":[{"source":"Documents","mode":"ro","target":"/work"}]},"display":{"wayland":true},"audio":{"pipewire":true,"pulse":true},"devices":{"gpu":true},"dbus":{"mode":"proxy"},"ssh_agent":{"enabled":false}},"runtime":` + runtimeJSON + `}`,
+	} {
+		badPath := filepath.Join(dir, "bad-v2.json")
+		if err := os.WriteFile(badPath, []byte(bad), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := LoadSnapshot(badPath, "ubuntu", home); err == nil {
+			t.Errorf("LoadSnapshot accepted v2 legacy bypass: %s", bad)
+		}
+	}
+	// Valid path-preserving explicit target is accepted.
+	good := `{"version":2,"container":"ubuntu","profile":"strict","sandbox":{"network":"pasta","shm_size":"512m","home":{"mode":"isolated","shares":[{"source":"Documents","mode":"ro","target":"/home/alice/Documents"}]},"display":{"wayland":true},"audio":{"pipewire":true,"pulse":true},"devices":{"gpu":true},"dbus":{"mode":"proxy"},"ssh_agent":{"enabled":false}},"runtime":` + runtimeJSON + `}`
+	goodPath := filepath.Join(dir, "good-v2.json")
+	if err := os.WriteFile(goodPath, []byte(good), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := LoadSnapshot(goodPath, "ubuntu", home)
+	if err != nil {
+		t.Fatalf("LoadSnapshot rejected path-preserving target: %v", err)
+	}
+	if len(loaded.Sandbox.Home.Shares) != 1 || loaded.Sandbox.Home.Shares[0].Legacy {
+		t.Fatalf("loaded share = %+v", loaded.Sandbox.Home.Shares)
+	}
+	// A v1 snapshot still migrates with its validated legacy target in memory.
+	v1 := `{"version":1,"container":"ubuntu","profile":"isolated","image":"img:1","isolated":{"network":"pasta","home":{"mode":"isolated","shares":[{"source":"` + documents + `","target":"/work","read_only":true}]},"display":{"wayland":true},"audio":{"pipewire":true,"pulse":true},"devices":{"gpu":true},"dbus":{"mode":"proxy"},"extra_volumes":[]},"runtime":` + runtimeJSON + `}`
+	v1Path := filepath.Join(dir, "v1.json")
+	if err := os.WriteFile(v1Path, []byte(v1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	v1Snap, err := LoadSnapshot(v1Path, "ubuntu", home)
+	if err != nil {
+		t.Fatalf("v1 snapshot migration failed: %v", err)
+	}
+	if len(v1Snap.Sandbox.Home.Shares) != 1 || !v1Snap.Sandbox.Home.Shares[0].Legacy || v1Snap.Sandbox.Home.Shares[0].Target != "/work" {
+		t.Fatalf("v1 migrated share = %+v", v1Snap.Sandbox.Home.Shares)
 	}
 }
 

@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/canonical/distrobox-snap/internal/containerlock"
 	"github.com/canonical/distrobox-snap/internal/dbusproxy"
 	"github.com/canonical/distrobox-snap/internal/isolated"
 	"github.com/canonical/distrobox-snap/internal/profile"
@@ -418,6 +419,21 @@ func (b DistroboxBackend) ensureContainer(container string, env []string) (strin
 		}
 		defer lock.Close()
 	}
+	// The per-container lock stays held across the existence check,
+	// reconcile rm -f and recreate/create so the proxy scanner and monitor
+	// never treat the briefly absent container as removed. It is separate
+	// from the broader process-global creation lock.
+	if b.SnapEnv != nil {
+		lockPath, err := b.SnapEnv.ContainerLockPath(container)
+		if err != nil {
+			return "", fmt.Errorf("lock toolbox container %q: %w", container, err)
+		}
+		lock, err := containerlock.Acquire(lockPath)
+		if err != nil {
+			return "", fmt.Errorf("lock toolbox container %q: %w", container, err)
+		}
+		defer func() { _ = lock.Close() }()
+	}
 
 	podman := b.PodmanBinary
 	if podman == "" {
@@ -507,16 +523,17 @@ func (b DistroboxBackend) ensureContainer(container string, env []string) (strin
 			return "", err
 		}
 		creator := &isolated.Creator{
-			Env:         *b.SnapEnv,
-			Podman:      podman,
-			BaseEnv:     env,
-			Runner:      isolatedRunnerAdapter{r: runner},
-			UID:         b.effectiveUID(),
-			GID:         b.effectiveGID(),
-			HostRoot:    b.HostRoot,
-			RuntimeBase: b.RuntimeBase,
-			Timeout:     timeout,
-			Logger:      b.logger().Printf,
+			Env:               *b.SnapEnv,
+			Podman:            podman,
+			BaseEnv:           env,
+			Runner:            isolatedRunnerAdapter{r: runner},
+			UID:               b.effectiveUID(),
+			GID:               b.effectiveGID(),
+			HostRoot:          b.HostRoot,
+			RuntimeBase:       b.RuntimeBase,
+			Timeout:           timeout,
+			Logger:            b.logger().Printf,
+			ContainerLockHeld: true,
 		}
 		if err := creator.CreateWithEffectiveProfile(ctx, isolated.CreateOptions{
 			Container:  container,
@@ -604,16 +621,17 @@ func (b DistroboxBackend) reconcileExistingContainer(ctx context.Context, runner
 		return fmt.Errorf("remove container %q for reconcile: podman exit %d: %s", container, res.ExitCode, commandOutput(res))
 	}
 	creator := &isolated.Creator{
-		Env:         snapEnv,
-		Podman:      podman,
-		BaseEnv:     env,
-		Runner:      isolatedRunnerAdapter{r: runner},
-		UID:         b.effectiveUID(),
-		GID:         b.effectiveGID(),
-		HostRoot:    b.HostRoot,
-		RuntimeBase: b.RuntimeBase,
-		Timeout:     b.CreateTimeout,
-		Logger:      b.logger().Printf,
+		Env:               snapEnv,
+		Podman:            podman,
+		BaseEnv:           env,
+		Runner:            isolatedRunnerAdapter{r: runner},
+		UID:               b.effectiveUID(),
+		GID:               b.effectiveGID(),
+		HostRoot:          b.HostRoot,
+		RuntimeBase:       b.RuntimeBase,
+		Timeout:           b.CreateTimeout,
+		Logger:            b.logger().Printf,
+		ContainerLockHeld: true,
 	}
 	if err := creator.CreateWithEffectiveProfile(ctx, isolated.CreateOptions{
 		Container:  container,

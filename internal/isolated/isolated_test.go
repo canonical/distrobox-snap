@@ -955,6 +955,88 @@ func TestCreatorCreatesDBusProxyDirAndMount(t *testing.T) {
 	}
 }
 
+func TestCreatorCreateUsesMatchingProfileDefaults(t *testing.T) {
+	root := shortTempDir(t)
+	env := testCreateEnv(t, root)
+	if err := os.MkdirAll(filepath.Join(env.RealHome, "Documents"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runtimeBase := filepath.Join(root, "runuser")
+	fakeRoot := filepath.Join(root, "host")
+	newCreator := func(runner *recordingRunner) *Creator {
+		return &Creator{
+			Env:         env,
+			Podman:      "/snap/distrobox/x1/bin/podman",
+			BaseEnv:     []string{"DISTROBOX_SNAP_APP=toolboxd"},
+			Runner:      runner,
+			UID:         1000,
+			GID:         1000,
+			HostRoot:    fakeRoot,
+			RuntimeBase: runtimeBase,
+		}
+	}
+
+	strictRunner := &recordingRunner{}
+	if err := newCreator(strictRunner).Create(context.Background(), CreateOptions{
+		Container: "strictbox", Image: "img:1", Profile: profile.ProfileStrict,
+	}); err != nil {
+		t.Fatalf("Create strict: %v", err)
+	}
+	if len(strictRunner.calls) != 1 {
+		t.Fatalf("strict create calls = %d", len(strictRunner.calls))
+	}
+	strictArgs := strings.Join(strictRunner.calls[0].argv, " ")
+	if !strings.Contains(strictArgs, "--label distrobox.snap.profile=strict") {
+		t.Errorf("strict Create argv missing strict label: %s", strictArgs)
+	}
+	if strings.Contains(strictArgs, ":/home/alice/Documents") {
+		t.Errorf("strict Create mounted default profile shares: %s", strictArgs)
+	}
+	strictSnapPath, _ := env.ContainerProfilePath("strictbox")
+	strictSnap, err := profile.LoadSnapshot(strictSnapPath, "strictbox", env.RealHome)
+	if err != nil {
+		t.Fatalf("load strict snapshot: %v", err)
+	}
+	if strictSnap.Profile != profile.ProfileStrict || len(strictSnap.Sandbox.Home.Shares) != 0 {
+		t.Fatalf("strict snapshot = %+v shares=%+v", strictSnap, strictSnap.Sandbox.Home.Shares)
+	}
+
+	defaultRunner := &recordingRunner{}
+	if err := newCreator(defaultRunner).Create(context.Background(), CreateOptions{
+		Container: "defaultbox", Image: "img:1", Profile: profile.ProfileDefault,
+	}); err != nil {
+		t.Fatalf("Create default: %v", err)
+	}
+	if len(defaultRunner.calls) != 1 {
+		t.Fatalf("default create calls = %d", len(defaultRunner.calls))
+	}
+	defaultArgs := strings.Join(defaultRunner.calls[0].argv, " ")
+	if !strings.Contains(defaultArgs, "--label distrobox.snap.profile=default") {
+		t.Errorf("default Create argv missing default label: %s", defaultArgs)
+	}
+	if !strings.Contains(defaultArgs, "--volume "+filepath.Join(env.RealHome, "Documents")+":/home/alice/Documents:rprivate") {
+		t.Errorf("default Create argv missing Documents share: %s", defaultArgs)
+	}
+	defaultSnapPath, _ := env.ContainerProfilePath("defaultbox")
+	defaultSnap, err := profile.LoadSnapshot(defaultSnapPath, "defaultbox", env.RealHome)
+	if err != nil {
+		t.Fatalf("load default snapshot: %v", err)
+	}
+	if defaultSnap.Profile != profile.ProfileDefault || len(defaultSnap.Sandbox.Home.Shares) != len(profile.DefaultHomeShares()) {
+		t.Fatalf("default snapshot = %+v shares=%+v", defaultSnap, defaultSnap.Sandbox.Home.Shares)
+	}
+
+	badRunner := &recordingRunner{}
+	if err := newCreator(badRunner).Create(context.Background(), CreateOptions{
+		Container: "badbox", Image: "img:1", Profile: profile.ProfileClassic,
+	}); err == nil {
+		t.Fatal("Create accepted classic profile")
+	}
+	if len(badRunner.calls) != 0 {
+		t.Fatalf("Create ran podman for classic profile: %v", badRunner.calls)
+	}
+}
+
 func TestPrepareExecDBusModeProxyAndNone(t *testing.T) {
 	root := shortTempDir(t)
 	env := testCreateEnv(t, root)

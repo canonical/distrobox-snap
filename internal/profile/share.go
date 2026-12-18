@@ -25,11 +25,11 @@ type Share struct {
 	Source string `json:"source"`
 	Mode   string `json:"mode"`
 	Target string `json:"target,omitempty"`
-	// Legacy marks a v1-migrated share whose explicit target was validated
-	// by schema v1 but is not path-preserving under the v2 rule. It is only
-	// set by migration (or in persisted migrated snapshots/configs) and its
-	// target is still validated against the safe v1 target rules.
-	Legacy bool `json:"legacy,omitempty"`
+	// Legacy marks an in-memory v1-migrated share whose explicit target was
+	// validated by schema v1 but is not path-preserving under the v2 rule. It
+	// is never serialized or accepted from schema v2 JSON; its target is
+	// still validated against the safe v1 target rules.
+	Legacy bool `json:"-"`
 }
 
 // ResolvedShare is a validated share with its canonical host source and

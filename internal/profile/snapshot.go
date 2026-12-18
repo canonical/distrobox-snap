@@ -248,22 +248,6 @@ func LoadSnapshot(path, container, realHome string) (Snapshot, error) {
 			s.Profile = ProfileStrict
 			s.Legacy = true
 		}
-		if s.Sandbox != nil {
-			for i := range s.Sandbox.Home.Shares {
-				sh := &s.Sandbox.Home.Shares[i]
-				if sh.Target == "" || sh.Legacy {
-					continue
-				}
-				plain := *sh
-				plain.Target = ""
-				plain.Legacy = false
-				if r, rerr := resolveShare(plain, realHome); rerr == nil && sh.Target != r.Target {
-					// Persisted legacy v1 target on an otherwise v2
-					// snapshot (the in-memory Legacy flag is not serialized).
-					sh.Legacy = true
-				}
-			}
-		}
 		if err := s.Validate(container, realHome); err != nil {
 			return Snapshot{}, fmt.Errorf("validate profile snapshot %s: %w", path, err)
 		}
@@ -276,10 +260,16 @@ func LoadSnapshot(path, container, realHome string) (Snapshot, error) {
 	return s, nil
 }
 
-// SaveSnapshot atomically writes a snapshot (mode 0600).
+// SaveSnapshot atomically writes a snapshot (mode 0600). Schema v2 snapshots
+// cannot persist v1-migrated non-path-preserving shares.
 func SaveSnapshot(path string, s Snapshot) error {
 	if path == "" {
 		return errors.New("snapshot path is empty")
+	}
+	if s.Sandbox != nil {
+		if err := rejectLegacyShares(s.Sandbox.Home.Shares, "sandbox.home.shares"); err != nil {
+			return err
+		}
 	}
 	data, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
@@ -289,8 +279,13 @@ func SaveSnapshot(path string, s Snapshot) error {
 	return writeAtomic(path, data, 0o600)
 }
 
-// Validate checks snapshot structure and the embedded sandbox profile.
-func (s Snapshot) Validate(container, realHome string) error {
+// Validate checks snapshot structure and the embedded sandbox profile. It
+// normalizes the embedded sandbox profile in place (for example filling the
+// default shm_size and nil slices) so callers observe validated defaults.
+func (s *Snapshot) Validate(container, realHome string) error {
+	if s == nil {
+		return errors.New("snapshot is nil")
+	}
 	if s.Version != Version {
 		return fmt.Errorf("unsupported snapshot version %d (want %d)", s.Version, Version)
 	}
@@ -314,6 +309,7 @@ func (s Snapshot) Validate(container, realHome string) error {
 		if err := sp.Validate(realHome); err != nil {
 			return err
 		}
+		s.Sandbox = &sp
 		if s.Runtime == nil {
 			return errors.New("sandbox snapshot is missing runtime information")
 		}

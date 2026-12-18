@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/canonical/distrobox-snap/internal/containerlock"
 	"github.com/canonical/distrobox-snap/internal/isolated"
 	"github.com/canonical/distrobox-snap/internal/profile"
 	"github.com/canonical/distrobox-snap/internal/protocol"
@@ -152,8 +153,41 @@ func ParseIsolatedCreateArgs(args []string) (IsolatedCreateRequest, error) {
 // CreatePlan is the resolved CLI interception plan for `distrobox create`.
 type CreatePlan struct {
 	Profile  string
+	Help     bool
 	Isolated *IsolatedCreateRequest
 	Classic  []string // arguments after "create" for the upstream binary
+}
+
+func hasHelpFlag(args []string) bool {
+	for _, arg := range args {
+		if arg == "--" {
+			return false
+		}
+		if arg == "--help" || arg == "-h" {
+			return true
+		}
+	}
+	return false
+}
+
+// CreateHelpText returns the supported `distrobox create` usage for the
+// default/strict sandbox profiles.
+func CreateHelpText() string {
+	return `Usage: distrobox create [OPTIONS] [NAME]
+
+Create a toolbox container using the configured sandbox profile.
+
+Supported options with the default and strict profiles:
+  -n, --name NAME       container name (default "my-distrobox")
+  -i, --image IMAGE     container image (default "localhost/ubuntu-toolbox:26.04")
+      --profile PROFILE default, strict, or classic (legacy "isolated" = strict)
+  -Y, --yes             accept defaults (no prompts)
+  -p, --pull            pull the image before creating
+      --no-entry        do not create host desktop entries
+  -h, --help            show this help
+
+Full upstream Distrobox create options require --profile classic.
+`
 }
 
 // PlanCreate applies --profile/default_profile selection and validates the
@@ -169,6 +203,9 @@ func PlanCreate(args []string, cfg profile.Profile) (CreatePlan, error) {
 	}
 	switch kind {
 	case profile.ProfileDefault, profile.ProfileStrict:
+		if hasHelpFlag(remaining) {
+			return CreatePlan{Profile: kind, Help: true}, nil
+		}
 		req, err := ParseIsolatedCreateArgs(remaining)
 		if err != nil {
 			return CreatePlan{}, err
@@ -210,6 +247,18 @@ func RunIsolatedCreate(ctx context.Context, env snapenv.Env, baseEnv []string, r
 	if runner == nil {
 		runner = isolated.ExecRunner{}
 	}
+	if err := protocol.ValidateContainerName(req.Name); err != nil {
+		return fmt.Errorf("invalid container name %q: %w", req.Name, err)
+	}
+	lockPath, err := env.ContainerLockPath(req.Name)
+	if err != nil {
+		return fmt.Errorf("lock container %q: %w", req.Name, err)
+	}
+	lock, err := containerlock.Acquire(lockPath)
+	if err != nil {
+		return fmt.Errorf("lock container %q: %w", req.Name, err)
+	}
+	defer func() { _ = lock.Close() }()
 	podman := env.PodmanWrapperPath()
 	podmanEnv := snapenv.BuildIsolatedPodmanEnv(baseEnv, env)
 	check := func(argv ...string) (isolated.RunResult, error) {
@@ -259,12 +308,13 @@ func RunIsolatedCreate(ctx context.Context, env snapenv.Env, baseEnv []string, r
 		return err
 	}
 	creator := &isolated.Creator{
-		Env:     env,
-		Podman:  podman,
-		BaseEnv: baseEnv,
-		Runner:  runner,
-		UID:     os.Getuid(),
-		GID:     os.Getgid(),
+		Env:               env,
+		Podman:            podman,
+		BaseEnv:           baseEnv,
+		Runner:            runner,
+		UID:               os.Getuid(),
+		GID:               os.Getgid(),
+		ContainerLockHeld: true,
 	}
 	if err := creator.CreateWithEffectiveProfile(ctx, isolated.CreateOptions{
 		Container:  req.Name,
@@ -418,6 +468,18 @@ func ReconcileForEnter(ctx context.Context, env snapenv.Env, baseEnv []string, c
 	if runner == nil {
 		runner = isolated.ExecRunner{}
 	}
+	// Hold the per-container lock across snapshot inspection, rm -f and
+	// recreate so the D-Bus proxy scanner cannot delete the proxy directory
+	// or snapshot while the container is briefly absent.
+	lockPath, err := env.ContainerLockPath(container)
+	if err != nil {
+		return fmt.Errorf("lock container %q: %w", container, err)
+	}
+	lock, err := containerlock.Acquire(lockPath)
+	if err != nil {
+		return fmt.Errorf("lock container %q: %w", container, err)
+	}
+	defer func() { _ = lock.Close() }()
 	snapPath, err := env.ContainerProfilePath(container)
 	if err != nil {
 		return nil
@@ -486,12 +548,13 @@ func ReconcileForEnter(ctx context.Context, env snapenv.Env, baseEnv []string, c
 		return fmt.Errorf("remove container %q for reconcile: podman exit %d", container, res.ExitCode)
 	}
 	creator := &isolated.Creator{
-		Env:     env,
-		Podman:  podman,
-		BaseEnv: baseEnv,
-		Runner:  runner,
-		UID:     os.Getuid(),
-		GID:     os.Getgid(),
+		Env:               env,
+		Podman:            podman,
+		BaseEnv:           baseEnv,
+		Runner:            runner,
+		UID:               os.Getuid(),
+		GID:               os.Getgid(),
+		ContainerLockHeld: true,
 	}
 	if err := creator.CreateWithEffectiveProfile(ctx, isolated.CreateOptions{
 		Container:  container,
