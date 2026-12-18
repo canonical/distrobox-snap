@@ -421,9 +421,17 @@ func TestManagerRestartOnUnexpectedExitWhileRunning(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	// The restarted process should be alive and the socket visible again.
+	// The second argv block is logged before the helper binds the socket,
+	// so wait for readiness rather than checking immediately.
 	socket, _ := m.SocketPath("ubuntu")
-	if _, err := os.Lstat(socket); err != nil {
-		t.Fatalf("restarted proxy socket missing: %v", err)
+	socketDeadline := time.Now().Add(3 * time.Second)
+	for {
+		if _, err := os.Lstat(socket); err == nil {
+			break
+		} else if time.Now().After(socketDeadline) {
+			t.Fatalf("restarted proxy socket missing: %v", err)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 

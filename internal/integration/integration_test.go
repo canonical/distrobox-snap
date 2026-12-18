@@ -398,11 +398,12 @@ func TestEndToEndRawModeResizeExit(t *testing.T) {
 	pc := newPTYClient(t, d.path, defaultClientEnv(), 24, 80)
 	pc.waitRaw(3 * time.Second)
 
-	pc.send("echo MARKER-42; stty size; env; echo ENVEND\n")
+	pc.send("echo MARKER-42; stty size; env; printf 'ENV%s\\n' END\n")
 	pc.waitOutput("MARKER-42", 3*time.Second)
 	pc.waitOutput("24 80", 3*time.Second)
 	// Wait for the end marker: with a large inherited environment the
-	// output arrives in several PTY chunks after TERM is already visible.
+	// output arrives in several PTY chunks. Build the marker from two
+	// pieces so the echoed command line does not contain it.
 	out := pc.waitOutput("ENVEND", 3*time.Second)
 	for _, want := range []string{
 		"COLORTERM=truecolor", "LANG=en_US.UTF-8", "LC_ALL=C.UTF-8",
