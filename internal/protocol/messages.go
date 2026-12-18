@@ -100,9 +100,10 @@ func SignalName(sig uint8) string {
 }
 
 var (
-	envKeyRe     = regexp.MustCompile(`^(TERM|COLORTERM|LANG|LC_[A-Za-z0-9_]+|DISPLAY|WAYLAND_DISPLAY|XAUTHORITY|XDG_SESSION_TYPE|XDG_CURRENT_DESKTOP|XDG_SESSION_DESKTOP|PULSE_SERVER|PIPEWIRE_RUNTIME_DIR)$`)
+	envKeyRe     = regexp.MustCompile(`^(TERM|COLORTERM|VTE_VERSION|LANG|LC_[A-Za-z0-9_]+|DISPLAY|WAYLAND_DISPLAY|XAUTHORITY|XDG_SESSION_TYPE|XDG_CURRENT_DESKTOP|XDG_SESSION_DESKTOP|PULSE_SERVER|PIPEWIRE_RUNTIME_DIR)$`)
 	displayRe    = regexp.MustCompile(`^[A-Za-z0-9._:/+@=-]+$`)
 	sessionRe    = regexp.MustCompile(`^[A-Za-z0-9._:+-]+$`)
+	vteVersionRe = regexp.MustCompile(`^[0-9]{1,10}$`)
 	containerRe  = regexp.MustCompile(`^[a-zA-Z0-9]+([._-][a-zA-Z0-9]+)*$`)
 	utf8ValidStr = func(s string) bool { return utf8.ValidString(s) }
 )
@@ -204,6 +205,10 @@ func ValidateEnvEntry(key, value string) error {
 		return err
 	}
 	switch key {
+	case "VTE_VERSION":
+		if !vteVersionRe.MatchString(value) {
+			return fmt.Errorf("environment value for VTE_VERSION must be numeric")
+		}
 	case "DISPLAY":
 		if value == "" || !displayRe.MatchString(value) {
 			return fmt.Errorf("environment value for DISPLAY is invalid")

@@ -841,8 +841,9 @@ the full subuid mappings with the patched libsubid) remain V3 items.
   through the snap wrapper/environment), and relays bytes, resizes and
   signals.
 - `toolbox-shell` — static client. It checks the protocol version, sends
-  terminal size and an allowlisted environment (`TERM`, `COLORTERM`, `LANG`,
-  `LC_*`, plus `DISPLAY`, `WAYLAND_DISPLAY`, `XAUTHORITY`, `XDG_SESSION_TYPE`,
+  terminal size and an allowlisted environment (`TERM`, `COLORTERM`,
+  `VTE_VERSION`, `LANG`, `LC_*`, plus `DISPLAY`, `WAYLAND_DISPLAY`,
+  `XAUTHORITY`, `XDG_SESSION_TYPE`,
   `XDG_CURRENT_DESKTOP`, `XDG_SESSION_DESKTOP`, `PULSE_SERVER` and
   `PIPEWIRE_RUNTIME_DIR`; capped at 32 entries). Relative `WAYLAND_DISPLAY` is
   normalized against the client's `XDG_RUNTIME_DIR`; `XDG_RUNTIME_DIR` and
@@ -971,7 +972,7 @@ slot snap's private runtime directory when started as a snap user service.
   cleanly 0 without side effects.
 - The daemon never emits OSC 777; no systemd cgroup manager or session
   D-Bus is used.
-- Environment allowlist (`TERM`, `COLORTERM`, `LANG`, `LC_*` and session
+- Environment allowlist (`TERM`, `COLORTERM`, `VTE_VERSION`, `LANG`, `LC_*` and session
   display/audio variables `DISPLAY`, `WAYLAND_DISPLAY`, `XAUTHORITY`,
   `XDG_SESSION_TYPE`, `XDG_CURRENT_DESKTOP`, `XDG_SESSION_DESKTOP`,
   `PULSE_SERVER`, `PIPEWIRE_RUNTIME_DIR`) validated on both sides, with

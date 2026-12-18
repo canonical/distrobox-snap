@@ -122,6 +122,7 @@ func TestStartRoundTripAndValidation(t *testing.T) {
 			{Key: "PIPEWIRE_RUNTIME_DIR", Value: "/run/user/1000"},
 			{Key: "PULSE_SERVER", Value: "unix:/run/user/1000/pulse/native"},
 			{Key: "TERM", Value: "xterm-256color"},
+			{Key: "VTE_VERSION", Value: "8400"},
 			{Key: "WAYLAND_DISPLAY", Value: "/run/user/1000/snap.ubuntu-desktop-session/wayland-0"},
 			{Key: "XAUTHORITY", Value: "/run/user/1000/snap.ubuntu-desktop-session/.mutter-Xwaylandauth.ABC123"},
 			{Key: "XDG_CURRENT_DESKTOP", Value: "ubuntu:GNOME"},
@@ -164,6 +165,8 @@ func TestStartRoundTripAndValidation(t *testing.T) {
 		{"relative XAUTHORITY", protocol.StartRequest{Rows: 24, Cols: 80, Env: []protocol.EnvVar{{Key: "XAUTHORITY", Value: ".Xauthority"}}}.Encode()},
 		{"relative PULSE_SERVER", protocol.StartRequest{Rows: 24, Cols: 80, Env: []protocol.EnvVar{{Key: "PULSE_SERVER", Value: "unix:pulse/native"}}}.Encode()},
 		{"invalid DISPLAY", protocol.StartRequest{Rows: 24, Cols: 80, Env: []protocol.EnvVar{{Key: "DISPLAY", Value: ":0;x"}}}.Encode()},
+		{"invalid VTE_VERSION", protocol.StartRequest{Rows: 24, Cols: 80, Env: []protocol.EnvVar{{Key: "VTE_VERSION", Value: "0.84.0"}}}.Encode()},
+		{"empty VTE_VERSION", protocol.StartRequest{Rows: 24, Cols: 80, Env: []protocol.EnvVar{{Key: "VTE_VERSION", Value: ""}}}.Encode()},
 		{"invalid XDG_CURRENT_DESKTOP", protocol.StartRequest{Rows: 24, Cols: 80, Env: []protocol.EnvVar{{Key: "XDG_CURRENT_DESKTOP", Value: "ubuntu:GNOME$bad"}}}.Encode()},
 		{"path traversal WAYLAND_DISPLAY", protocol.StartRequest{Rows: 24, Cols: 80, Env: []protocol.EnvVar{{Key: "WAYLAND_DISPLAY", Value: "/run/user/1000/../wayland-0"}}}.Encode()},
 		{"env count too high", mutate(func(b []byte) []byte {
@@ -508,7 +511,7 @@ func TestValidateContainerName(t *testing.T) {
 
 func TestValidateEnvKeyValue(t *testing.T) {
 	for _, k := range []string{
-		"TERM", "COLORTERM", "LANG", "LC_ALL", "LC_CTYPE", "LC_1",
+		"TERM", "COLORTERM", "VTE_VERSION", "LANG", "LC_ALL", "LC_CTYPE", "LC_1",
 		"DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY",
 		"XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP",
 		"PULSE_SERVER", "PIPEWIRE_RUNTIME_DIR",

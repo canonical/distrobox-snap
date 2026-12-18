@@ -87,9 +87,11 @@ byte   value[valLen]
 
 Rules, enforced by both sides:
 
-- `key` must match `^(TERM|COLORTERM|LANG|LC_[A-Za-z0-9_]+|DISPLAY|WAYLAND_DISPLAY|XAUTHORITY|XDG_SESSION_TYPE|XDG_CURRENT_DESKTOP|XDG_SESSION_DESKTOP|PULSE_SERVER|PIPEWIRE_RUNTIME_DIR)$`, length 1..64.
+- `key` must match `^(TERM|COLORTERM|VTE_VERSION|LANG|LC_[A-Za-z0-9_]+|DISPLAY|WAYLAND_DISPLAY|XAUTHORITY|XDG_SESSION_TYPE|XDG_CURRENT_DESKTOP|XDG_SESSION_DESKTOP|PULSE_SERVER|PIPEWIRE_RUNTIME_DIR)$`, length 1..64.
 - `value` is valid UTF-8, contains no NUL, CR or LF, length 0..1024.
 - Key-specific value rules:
+  - `VTE_VERSION`: non-empty decimal digits only (`^[0-9]{1,10}$`); forwarded
+    so VTE shell integration (OSC 7) can activate inside the container.
   - `DISPLAY`: non-empty, only `A-Za-z0-9._:/+@=-` (for example `:0` or
     `localhost:10.0`).
   - `WAYLAND_DISPLAY`, `XAUTHORITY`, `PIPEWIRE_RUNTIME_DIR`: a clean absolute
