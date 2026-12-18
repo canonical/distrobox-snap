@@ -1,0 +1,54 @@
+name: build-snap
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  snap:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-26.04
+            suffix: ""
+          - runner: ubuntu-26.04-arm
+            suffix: "-arm64"
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Run Go tests
+        run: |
+          go test ./...
+          go vet ./...
+      - uses: snapcore/action-build@v1
+        id: snapcraft
+        with:
+          snapcraft-channel: edge
+      - name: Normalize snap filename
+        run: cp "${{ steps.snapcraft.outputs.snap }}" "distrobox${{ matrix.suffix }}.snap"
+      - name: Publish to desktop-26-latest release
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view desktop-26-latest -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+            || gh release create desktop-26-latest -R "$GITHUB_REPOSITORY" \
+                 --title "desktop/26 latest snap" \
+                 --notes "Rolling latest snap build; assets are replaced on every green build."
+          gh release upload desktop-26-latest "distrobox${{ matrix.suffix }}.snap" -R "$GITHUB_REPOSITORY" --clobber
+      - uses: actions/upload-artifact@v6
+        with:
+          name: snap${{ matrix.suffix }}
+          path: "distrobox${{ matrix.suffix }}.snap"
+          compression-level: 0
+          retention-days: 7
