@@ -99,19 +99,21 @@ func BuildExecEnv(snap profile.Snapshot, sessionEnv []string, xauthAvailable boo
 	}
 	input := EnvMap(sessionEnv)
 	out := map[string]string{
-		"HOME":              rt.UserHome,
-		"USER":              rt.User,
-		"LOGNAME":           rt.User,
-		"container":         "podman",
-		"CONTAINER_ID":      snap.Container,
-		"TERMINFO_DIRS":     "/usr/share/terminfo",
-		"GSETTINGS_BACKEND": "keyfile",
-		"PATH":              "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-		"XDG_RUNTIME_DIR":   fmt.Sprintf("/run/user/%d", uid),
-		"XDG_CONFIG_HOME":   rt.UserHome + "/.config",
-		"XDG_DATA_HOME":     rt.UserHome + "/.local/share",
-		"XDG_CACHE_HOME":    rt.UserHome + "/.cache",
-		"XDG_STATE_HOME":    rt.UserHome + "/.local/state",
+		"HOME":                     rt.UserHome,
+		"USER":                     rt.User,
+		"LOGNAME":                  rt.User,
+		"container":                "podman",
+		"CONTAINER_ID":             snap.Container,
+		"TERMINFO_DIRS":            "/usr/share/terminfo",
+		"GSETTINGS_BACKEND":        "keyfile",
+		"DEBIAN_FRONTEND":          "noninteractive",
+		"APT_LISTCHANGES_FRONTEND": "none",
+		"PATH":                     "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+		"XDG_RUNTIME_DIR":          fmt.Sprintf("/run/user/%d", uid),
+		"XDG_CONFIG_HOME":          rt.UserHome + "/.config",
+		"XDG_DATA_HOME":            rt.UserHome + "/.local/share",
+		"XDG_CACHE_HOME":           rt.UserHome + "/.cache",
+		"XDG_STATE_HOME":           rt.UserHome + "/.local/state",
 	}
 	if v, ok := input["TERM"]; ok && validTermValue(v) {
 		out["TERM"] = v

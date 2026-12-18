@@ -114,6 +114,10 @@ func TestDistroboxSnapPatchAppliesAndGuardsIsolatedProfile(t *testing.T) {
 		"ProfileLabelKey",
 		"/run/.distrobox.isolated",
 		"application export is disabled in the isolated profile",
+		`Defaults env_keep += "DEBIAN_FRONTEND"`,
+		`Defaults env_keep += "APT_LISTCHANGES_FRONTEND"`,
+		"DEBIAN_FRONTEND=noninteractive",
+		"APT_LISTCHANGES_FRONTEND=none",
 	} {
 		if !strings.Contains(patchText, want) {
 			t.Fatalf("distrobox patch missing expected content %q", want)
@@ -159,6 +163,9 @@ func TestDistroboxSnapPatchAppliesAndGuardsIsolatedProfile(t *testing.T) {
 		`if [ "${isolated}" -eq 0 ] && [ -d /run/host ]; then`,
 		`if [ ! -e /run/.distrobox.isolated ]; then`,
 		`HOST_WATCH=""`,
+		`Defaults env_keep += "DEBIAN_FRONTEND"`,
+		`Defaults env_keep += "APT_LISTCHANGES_FRONTEND"`,
+		`permit nopass setenv { DEBIAN_FRONTEND APT_LISTCHANGES_FRONTEND }`,
 	} {
 		if !strings.Contains(initScript, want) {
 			t.Errorf("patched distrobox-init missing %q", want)
@@ -203,6 +210,14 @@ func TestDistroboxSnapPatchAppliesAndGuardsIsolatedProfile(t *testing.T) {
 	podman := read("pkg/containermanager/providers/podman.go")
 	if !strings.Contains(podman, "FilterIsolatedEnvVars") || !strings.Contains(podman, "containerConfig.Labels[containermanager.ProfileLabelKey]") {
 		t.Errorf("patched podman provider missing isolated routing")
+	}
+	for _, want := range []string{
+		`"DEBIAN_FRONTEND=noninteractive"`,
+		`"APT_LISTCHANGES_FRONTEND=none"`,
+	} {
+		if !strings.Contains(podman, want) {
+			t.Errorf("patched podman provider missing classic apt env %q", want)
+		}
 	}
 	// The reconstructed pre-image intentionally contains only patch hunk
 	// context, so it is not a complete shell script to syntax-check here.

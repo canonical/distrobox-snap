@@ -372,6 +372,8 @@ func TestBuildCreateArgsGolden(t *testing.T) {
 		"--env", "container=podman",
 		"--env", "CONTAINER_ID=ubuntu",
 		"--env", "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/toolbox-dbus/bus",
+		"--env", "DEBIAN_FRONTEND=noninteractive",
+		"--env", "APT_LISTCHANGES_FRONTEND=none",
 		"--env", "GSETTINGS_BACKEND=keyfile",
 		"--env", "TERMINFO_DIRS=/usr/share/terminfo",
 		"--volume", "/dev/null:/run/.distrobox.rootless:ro",
@@ -417,6 +419,7 @@ func TestBuildCreateArgsGolden(t *testing.T) {
 		"keep-id:size=65536", "--user root:root", "--cap-add SYS_ADMIN",
 		"--pids-limit 4096", "/usr/bin/entrypoint", "/run/.distrobox.rootless:ro",
 		"HOME=/home/alice", "SHELL=bash", "container=podman", "CONTAINER_ID=ubuntu",
+		"DEBIAN_FRONTEND=noninteractive", "APT_LISTCHANGES_FRONTEND=none",
 		"TERMINFO_DIRS=/usr/share/terminfo", "manager=distrobox", "distrobox.version=2",
 		"distrobox.unshare_groups=0", "distrobox.snap.profile=isolated",
 	} {
@@ -637,6 +640,8 @@ func TestPrepareExecStrictEnvAndRewrites(t *testing.T) {
 		"--env=PIPEWIRE_RUNTIME_DIR=/run/user/1000",
 		"--env=XDG_RUNTIME_DIR=/run/user/1000",
 		"--env=DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/toolbox-dbus/bus",
+		"--env=DEBIAN_FRONTEND=noninteractive",
+		"--env=APT_LISTCHANGES_FRONTEND=none",
 		"--env=GSETTINGS_BACKEND=keyfile",
 		"--env=XDG_SESSION_TYPE=wayland", "--env=XDG_CURRENT_DESKTOP=ubuntu:GNOME",
 		"--env=XDG_SESSION_DESKTOP=ubuntu",
@@ -877,6 +882,9 @@ func TestBuildCreateArgsDBusNoneOmitsProxyMountAndEnv(t *testing.T) {
 			t.Errorf("dbus.mode=none args contain %q: %v", forbidden, got)
 		}
 	}
+	if !strings.Contains(joined, "DEBIAN_FRONTEND=noninteractive") || !strings.Contains(joined, "APT_LISTCHANGES_FRONTEND=none") {
+		t.Errorf("dbus.mode=none create args missing apt noninteractive env: %v", got)
+	}
 }
 
 func TestCreatorCreatesDBusProxyDirAndMount(t *testing.T) {
@@ -983,5 +991,9 @@ func TestPrepareExecDBusModeProxyAndNone(t *testing.T) {
 	}
 	if !strings.Contains(joinedNone, "--env=GSETTINGS_BACKEND=keyfile") {
 		t.Fatalf("mode none missing GSETTINGS_BACKEND=keyfile: %s", joinedNone)
+	}
+	if !strings.Contains(joinedNone, "--env=DEBIAN_FRONTEND=noninteractive") ||
+		!strings.Contains(joinedNone, "--env=APT_LISTCHANGES_FRONTEND=none") {
+		t.Fatalf("mode none missing apt noninteractive env: %s", joinedNone)
 	}
 }

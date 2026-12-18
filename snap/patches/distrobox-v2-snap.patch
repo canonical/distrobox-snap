@@ -88,7 +88,7 @@ index 2cd08d5..2a68082 100755
  	# First find command will grep through all files in the canonical directories
  	# and only list files that contain the $DISTROBOX_PATH.
 diff --git a/internal/inside-distrobox/assets/distrobox-init b/internal/inside-distrobox/assets/distrobox-init
-index a0b0890..39fd9bf 100755
+index a0b0890..8f16293 100755
 --- a/internal/inside-distrobox/assets/distrobox-init
 +++ b/internal/inside-distrobox/assets/distrobox-init
 @@ -75,6 +75,8 @@ rootful=0
@@ -324,7 +324,37 @@ index a0b0890..39fd9bf 100755
  
  	# This will ensure we have a first-shell password setup for an user if needed.
  	# We're going to use this later in case of rootful containers
-@@ -2806,6 +2854,9 @@ HOST_WATCH="
+@@ -2460,6 +2508,8 @@ fi
+ cat << EOF > /etc/sudoers.d/sudoers
+ Defaults !targetpw
+ Defaults !fqdn
++Defaults env_keep += "DEBIAN_FRONTEND"
++Defaults env_keep += "APT_LISTCHANGES_FRONTEND"
+ %wheel ALL=(ALL:ALL) ALL
+ %sudo ALL=(ALL:ALL) ALL
+ %root ALL=(ALL:ALL) ALL
+@@ -2470,7 +2520,7 @@ if [ -e /etc/doas.conf ]; then
+ permit persist :root
+ permit persist :wheel
+ permit nopass root
+-permit nopass keepenv setenv { PATH } root as root
++permit nopass keepenv setenv { PATH DEBIAN_FRONTEND APT_LISTCHANGES_FRONTEND } root as root
+ EOF
+ fi
+ # if no sudo but doas is present, we want to have it as an alias
+@@ -2503,9 +2553,9 @@ fi
+ if [ "${container_user_uid}" -ne 0 ] && [ "${rootful}" -eq 0 ]; then
+ 	# Ensure passwordless sudo is set up for user
+ 	printf "\"%s\" ALL = (root) NOPASSWD:ALL\n" "${container_user_name}" >> /etc/sudoers.d/sudoers
+-	# ditto for doas
++	# ditto for doas (preserve noninteractive apt frontend variables)
+ 	if [ -e /etc/doas.conf ]; then
+-		printf "permit nopass %s\n" "${container_user_name}" >> /etc/doas.conf
++		printf "permit nopass setenv { DEBIAN_FRONTEND APT_LISTCHANGES_FRONTEND } %s\n" "${container_user_name}" >> /etc/doas.conf
+ 	fi
+ fi
+ ###############################################################################
+@@ -2806,6 +2856,9 @@ HOST_WATCH="
  	/etc/localtime
  	/etc/resolv.conf
  "
@@ -564,7 +594,7 @@ index f86fd23..488a165 100644
  		return nil, nil, fmt.Errorf("error getting the executable path: %w", err)
  	}
 diff --git a/pkg/containermanager/providers/podman.go b/pkg/containermanager/providers/podman.go
-index fc90148..75ec3f8 100644
+index fc90148..3650488 100644
 --- a/pkg/containermanager/providers/podman.go
 +++ b/pkg/containermanager/providers/podman.go
 @@ -35,6 +35,7 @@ import (
@@ -575,7 +605,18 @@ index fc90148..75ec3f8 100644
  	"github.com/89luca89/distrobox/pkg/containermanager"
  	"github.com/89luca89/distrobox/pkg/ui"
  )
-@@ -913,6 +914,9 @@ func (p *Podman) generateEnterCommand(
+@@ -247,6 +248,10 @@ func (p *Podman) makeCreateCommand(
+ 		"TERMINFO_DIRS=/usr/share/terminfo:/run/host/usr/share/terminfo",
+ 	)
+ 	options = append(options, "--env", fmt.Sprintf("CONTAINER_ID=%s", containerName))
++	// Keep apt/debconf noninteractive and preserved through sudo/doas for
++	// classic containers as well as the isolated profile.
++	options = append(options, "--env", "DEBIAN_FRONTEND=noninteractive")
++	options = append(options, "--env", "APT_LISTCHANGES_FRONTEND=none")
+ 	options = append(options, "--volume", "/tmp:/tmp"+containermanager.BindPropagation())
+ 	options = append(options, "--volume", fmt.Sprintf("%s:%s", distroboxExportPath, "/usr/bin/distrobox-export:ro"))
+ 	options = append(
+@@ -913,6 +918,9 @@ func (p *Podman) generateEnterCommand(
  			ContainerHome: userenv.LoadUserEnvironment(ctx).Home,
  		}
  	}
@@ -585,7 +626,7 @@ index fc90148..75ec3f8 100644
  	// User selection
  	if containerConfig.UnshareGroups {
  		cmd = append(cmd, "--user=root")
-@@ -933,11 +937,16 @@ func (p *Podman) generateEnterCommand(
+@@ -933,11 +941,16 @@ func (p *Podman) generateEnterCommand(
  	if err != nil {
  		return nil, nil, fmt.Errorf("error getting the workdir: %w", err)
  	}
@@ -603,7 +644,7 @@ index fc90148..75ec3f8 100644
  	if err != nil {
  		return nil, nil, fmt.Errorf("error getting the executable path: %w", err)
  	}
-@@ -946,19 +955,32 @@ func (p *Podman) generateEnterCommand(
+@@ -946,19 +959,32 @@ func (p *Podman) generateEnterCommand(
  	cmd = append(cmd, fmt.Sprintf("--env=CONTAINER_ID=%s", containerName))
  	cmd = append(cmd, fmt.Sprintf("--env=DISTROBOX_PATH=%s", executablePath))
  

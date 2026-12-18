@@ -513,7 +513,18 @@ Defaults and validation:
   `mode=proxy` (classic and `mode=none` skip the wait). In `none` mode no
   proxy, socket, mount or `DBUS_SESSION_BUS_ADDRESS` is provided.
   Isolated containers also set `GSETTINGS_BACKEND=keyfile` (create and
-  exec env) to avoid any host dconf/D-Bus Settings backend.
+  exec env) to avoid any host dconf/D-Bus Settings backend, and set
+  `DEBIAN_FRONTEND=noninteractive` plus
+  `APT_LISTCHANGES_FRONTEND=none` in both container create config and
+  isolated exec env so `apt-get install` never tries the Dialog debconf
+  frontend. The distrobox-init snap patch adds matching sudoers
+  `Defaults env_keep` entries (and doas `setenv`) for both classic and
+  isolated containers, because sudo strips environment variables by
+  default. Classic podman create also gains the same noninteractive apt
+  env for parity. Known Ubuntu limitation inside containers:
+  `chromium-browser` is a snap-transitional stub in 26.04 and cannot
+  launch the host snap from inside a toolbox container; do not attempt
+  to work around it with `--no-sandbox` or by mounting host `/snap`.
 - `privileged` is always false; `true` is rejected by validation.
 
 Isolated containers are created directly with snap `podman create`:
@@ -591,8 +602,10 @@ host bus path is exposed in the container child, and the container can
 connect only to `/run/user/<uid>/toolbox-dbus/bus`. Lean follow-up live
 checks: first auto-create without the HOME workaround, PTY retest after
 the snapd ptmx rule update, CLI proxy start and snapshot/proxy cleanup
-after CLI rm, and `mousepad` both with opt-in `dbus.proxy.own`
-(`org.xfce.mousepad`) and without own using `--disable-server`.
+after CLI rm, `mousepad` both with opt-in `dbus.proxy.own`
+(`org.xfce.mousepad`) and without own using `--disable-server`, and
+`sudo apt-get install` without debconf Dialog warnings in fresh classic
+and isolated containers (the current old VM needs a rebuilt image).
 
 ## Build and tests
 
@@ -874,8 +887,9 @@ argv/readiness/restart/cleanup lifecycle, proxy scanner ensure/cleanup
 for CLI-created and removed containers, CLI enter target parsing and
 proxy-socket readiness waits, real `xdg-dbus-proxy` readiness/connect
 when available, isolated podman env resolution preserving real snap
-paths, GSETTINGS keyfile env, and isolated create/exec proxy mount/env
-with no host bus pass-through.
+paths, GSETTINGS keyfile env, apt noninteractive env/sudoers/doas patch
+checks, and isolated create/exec proxy mount/env with no host bus
+pass-through.
 
 ## Not covered (V3 remaining)
 
