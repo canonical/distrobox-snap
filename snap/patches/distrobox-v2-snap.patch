@@ -460,15 +460,17 @@ index f26be79..db83028 100644
  	"regexp"
  	"runtime"
  	"slices"
-@@ -75,6 +76,11 @@ const (
+@@ -75,6 +76,13 @@ const (
  	// VersionLabelKey is the container label used to record the distrobox
  	// schema version a container was created with.
  	VersionLabelKey = "distrobox.version"
 +
 +	// Snap profile labels. Containers created by the snap wrapper record
-+	// whether they use the hardened isolated profile or the classic one.
++	// the effective schema v2 profile (default/strict) or the classic one.
 +	ProfileLabelKey = "distrobox.snap.profile"
 +	ProfileIsolated = "isolated"
++	ProfileDefault  = "default"
++	ProfileStrict   = "strict"
  )
  
  type Container struct {
@@ -616,12 +618,17 @@ index fc90148..3650488 100644
  	options = append(options, "--volume", "/tmp:/tmp"+containermanager.BindPropagation())
  	options = append(options, "--volume", fmt.Sprintf("%s:%s", distroboxExportPath, "/usr/bin/distrobox-export:ro"))
  	options = append(
-@@ -913,6 +918,9 @@ func (p *Podman) generateEnterCommand(
+@@ -913,6 +918,14 @@ func (p *Podman) generateEnterCommand(
  			ContainerHome: userenv.LoadUserEnvironment(ctx).Home,
  		}
  	}
-+	isolated := containerConfig.Labels != nil &&
-+		containerConfig.Labels[containermanager.ProfileLabelKey] == containermanager.ProfileIsolated
++	isolatedProfile := ""
++	if containerConfig.Labels != nil {
++		isolatedProfile = containerConfig.Labels[containermanager.ProfileLabelKey]
++	}
++	isolated := isolatedProfile == containermanager.ProfileIsolated ||
++		isolatedProfile == containermanager.ProfileDefault ||
++		isolatedProfile == containermanager.ProfileStrict
 +
  	// User selection
  	if containerConfig.UnshareGroups {

@@ -43,7 +43,7 @@ const (
 	LabelUnshareGroups       = "distrobox.unshare_groups"
 	LabelProfile             = "distrobox.snap.profile"
 	LabelProfileSchema       = "distrobox.snap.profile.schema"
-	ProfileSchemaVersion     = "1"
+	ProfileSchemaVersion     = "2"
 )
 
 // Env describes the snap runtime paths for one user.
@@ -287,9 +287,11 @@ func BaseLabels() map[string]string {
 }
 
 // LabelsForProfile returns all labels for a newly created container of the
-// given profile.
+// given effective profile. The legacy "isolated" name is normalized to
+// "strict" for new containers.
 func LabelsForProfile(kind string) (map[string]string, error) {
-	if kind != profile.ProfileIsolated && kind != profile.ProfileClassic {
+	kind = profile.NormalizeProfileName(kind)
+	if !profile.ValidProfileName(kind) {
 		return nil, fmt.Errorf("invalid profile %q", kind)
 	}
 	labels := BaseLabels()

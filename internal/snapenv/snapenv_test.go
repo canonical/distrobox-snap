@@ -758,7 +758,7 @@ func TestProfilePathsSlugsAndLabels(t *testing.T) {
 		t.Fatalf("ContainerRuntimePath = %q", r)
 	}
 
-	for _, kind := range []string{"isolated", "classic"} {
+	for _, kind := range []string{"default", "strict", "classic"} {
 		labels, err := LabelsForProfile(kind)
 		if err != nil {
 			t.Fatal(err)
@@ -768,7 +768,7 @@ func TestProfilePathsSlugsAndLabels(t *testing.T) {
 			"distrobox.version":             "2",
 			"distrobox.unshare_groups":      "0",
 			"distrobox.snap.profile":        kind,
-			"distrobox.snap.profile.schema": "1",
+			"distrobox.snap.profile.schema": "2",
 		}
 		for k, v := range want {
 			if labels[k] != v {
@@ -789,12 +789,16 @@ func TestProfilePathsSlugsAndLabels(t *testing.T) {
 			"--label distrobox.version=2",
 			"--label distrobox.unshare_groups=0",
 			"--label distrobox.snap.profile=" + kind,
-			"--label distrobox.snap.profile.schema=1",
+			"--label distrobox.snap.profile.schema=2",
 		} {
 			if !strings.Contains(joined, wantArg) {
 				t.Errorf("label args %q missing %q", joined, wantArg)
 			}
 		}
+	}
+	// Legacy isolated normalizes to strict for new containers.
+	if labels, err := LabelsForProfile("isolated"); err != nil || labels["distrobox.snap.profile"] != "strict" || labels["distrobox.snap.profile.schema"] != "2" {
+		t.Errorf("legacy isolated labels = %v, %v", labels, err)
 	}
 	if _, err := LabelsForProfile("bogus"); err == nil {
 		t.Error("LabelsForProfile accepted invalid profile")
@@ -810,7 +814,7 @@ func TestProvisionEnsuresDefaultProfileConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{`"version": 1`, `"default_profile": "isolated"`, `"network": "pasta"`, `"mode": "proxy"`} {
+	for _, want := range []string{`"version": 2`, `"default_profile": "default"`, `"network": "pasta"`, `"mode": "proxy"`, `"shm_size": "512m"`, `"ssh_agent": {`, `"source": "Desktop"`, `"isolation": "reduced"`} {
 		if !strings.Contains(string(data), want) {
 			t.Fatalf("default profile missing %q:\n%s", want, data)
 		}

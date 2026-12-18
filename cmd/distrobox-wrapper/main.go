@@ -62,13 +62,16 @@ func run() error {
 		if err != nil {
 			return err
 		}
-		if plan.Profile == profile.ProfileIsolated {
+		if profile.IsSandboxProfile(plan.Profile) {
 			return wrapper.RunIsolatedCreate(context.Background(), env, os.Environ(), *plan.Isolated, nil)
 		}
 		return execUpstream(env, append([]string{"create"}, plan.Classic...))
 	}
 	if len(args) > 0 && args[0] == "enter" {
 		if name, ok := wrapper.EnterTarget(args[1:], wrapper.DefaultCreateName); ok {
+			if err := wrapper.ReconcileForEnter(context.Background(), env, os.Environ(), name, nil); err != nil {
+				return err
+			}
 			if err := wrapper.WaitForDBusProxy(context.Background(), env, name, "", 5*time.Second); err != nil {
 				return err
 			}

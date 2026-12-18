@@ -1,7 +1,8 @@
 // Package profile defines the versioned toolbox profile schema and the
-// per-container profile snapshot. The default profile is the hardened
-// "isolated" profile; "classic" preserves the existing upstream Distrobox
-// host-sharing behavior.
+// per-container profile snapshot. Schema v2 has three profiles: default
+// (isolated dotfiles plus visible home folders shared read-write by default),
+// strict (isolated dotfiles, no automatic host folders), and classic
+// (upstream Distrobox opt-in with explicitly flagged reduced isolation).
 package profile
 
 import (
@@ -18,12 +19,18 @@ import (
 
 const (
 	// Version is the current toolbox profile schema version.
-	Version = 1
+	Version = 2
 
-	// ProfileIsolated is the hardened default profile.
-	ProfileIsolated = "isolated"
+	// ProfileDefault is the new default profile: isolated dotfiles plus
+	// configured visible host folders.
+	ProfileDefault = "default"
+	// ProfileStrict is the isolated profile with zero automatic shares.
+	ProfileStrict = "strict"
 	// ProfileClassic opts into the existing full host-sharing behavior.
 	ProfileClassic = "classic"
+	// ProfileIsolated is the legacy v1 name, accepted as a compatibility
+	// alias for strict in --profile and legacy labels/snapshots.
+	ProfileIsolated = "isolated"
 
 	NetworkPasta = "pasta"
 	NetworkHost  = "host"
@@ -34,17 +41,56 @@ const (
 	DBusModeProxy = "proxy"
 	DBusModeNone  = "none"
 
+	// IsolationReduced is the explicit classic profile metadata flag.
+	IsolationReduced = "reduced"
+
+	// DefaultShmSize is the default container /dev/shm size.
+	DefaultShmSize = "512m"
+
 	maxVolumes     = 32
 	maxDBusAllow   = 64
 	maxDBusNameLen = 255
+	maxShmSizeLen  = 32
 )
 
 var (
-	dbusNameRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_-]*(\.[A-Za-z_][A-Za-z0-9_-]*)+$`)
+	dbusNameRe  = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_-]*(\.[A-Za-z_][A-Za-z0-9_-]*)+$`)
+	userNameRe  = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9._-]{0,63}$`)
+	shmSizeRe   = regexp.MustCompile(`^[1-9][0-9]*(?:[bB]|[kKmMgG](?:[iI]?[bB])?)$`)
+	profileList = []string{ProfileDefault, ProfileStrict, ProfileClassic}
 )
 
+// IsSandboxProfile reports whether kind names a non-classic sandbox profile
+// (including the legacy v1 isolated name).
+func IsSandboxProfile(kind string) bool {
+	switch kind {
+	case ProfileDefault, ProfileStrict, ProfileIsolated:
+		return true
+	default:
+		return false
+	}
+}
+
+// NormalizeProfileName maps the legacy isolated alias to strict.
+func NormalizeProfileName(kind string) string {
+	if kind == ProfileIsolated {
+		return ProfileStrict
+	}
+	return kind
+}
+
+// ValidProfileName reports whether kind is a canonical profile name.
+func ValidProfileName(kind string) bool {
+	for _, p := range profileList {
+		if kind == p {
+			return true
+		}
+	}
+	return false
+}
+
 // defaultDBusTalkAllowlist is the default filtered-proxy talk policy for
-// isolated containers (Flatpak-style --talk rules; --own is opt-in).
+// sandbox containers (Flatpak-style --talk rules; --own is opt-in).
 var defaultDBusTalkAllowlist = []string{
 	"org.freedesktop.Notifications",
 	"org.gtk.Notifications",
@@ -56,7 +102,7 @@ var defaultDBusTalkAllowlist = []string{
 
 // forbiddenDBusNames are denied even if present in a user profile. These
 // names cover risky session-bus services and system-bus services; raw host
-// bus access is never allowed in isolated mode.
+// bus access is never allowed in sandbox mode.
 var forbiddenDBusNames = []string{
 	"org.freedesktop.DBus",
 	"org.freedesktop.systemd1",
@@ -120,45 +166,70 @@ func validateDBusPolicyName(name string) error {
 	return nil
 }
 
+// ValidateShmSize validates a podman --shm-size value: a positive integer
+// with a supported unit suffix (for example 512m).
+func ValidateShmSize(size string) error {
+	if size == "" || len(size) > maxShmSizeLen || !shmSizeRe.MatchString(size) {
+		return fmt.Errorf("invalid shm_size %q (want a positive size with unit, e.g. \"512m\")", size)
+	}
+	return nil
+}
+
 // Profile is the user toolbox profile configuration stored under
 // $SNAP_USER_COMMON/config/toolbox-profile.json.
 type Profile struct {
-	Version        int             `json:"version"`
-	DefaultProfile string          `json:"default_profile"`
-	Isolated       IsolatedProfile `json:"isolated"`
-	Classic        ClassicProfile  `json:"classic"`
+	Version        int            `json:"version"`
+	DefaultProfile string         `json:"default_profile"`
+	Default        SandboxProfile `json:"default"`
+	Strict         SandboxProfile `json:"strict"`
+	Classic        ClassicProfile `json:"classic"`
 }
 
 // ClassicProfile is the classic profile preset. It intentionally has no
-// isolation knobs: classic uses the upstream Distrobox create/enter path
-// with full host sharing.
+// sandbox isolation knobs: classic uses the upstream Distrobox create/enter
+// path with full host sharing. Isolation explicitly records the reduced
+// isolation caveat for Settings UIs and migrations.
 type ClassicProfile struct {
-	Preset string `json:"preset"`
+	Preset    string `json:"preset"`
+	Isolation string `json:"isolation"`
 }
 
-// IsolatedProfile is the hardened default profile configuration.
-type IsolatedProfile struct {
-	Network      string         `json:"network"`
-	Home         HomeProfile    `json:"home"`
-	Display      DisplayProfile `json:"display"`
-	Audio        AudioProfile   `json:"audio"`
-	Devices      DevicesProfile `json:"devices"`
-	DBus         DBusProfile    `json:"dbus"`
-	Privileged   bool           `json:"privileged"`
-	ExtraVolumes []VolumeMount  `json:"extra_volumes"`
+// SandboxProfile is the hardened non-classic profile configuration.
+type SandboxProfile struct {
+	Network      string          `json:"network"`
+	ShmSize      string          `json:"shm_size"`
+	Home         HomeProfile     `json:"home"`
+	Display      DisplayProfile  `json:"display"`
+	Audio        AudioProfile    `json:"audio"`
+	Devices      DevicesProfile  `json:"devices"`
+	DBus         DBusProfile     `json:"dbus"`
+	SSHAgent     SSHAgentProfile `json:"ssh_agent"`
+	Privileged   bool            `json:"privileged"`
+	ExtraVolumes []VolumeMount   `json:"extra_volumes,omitempty"`
 }
 
-// HomeProfile controls the container home directory and explicit shares.
+// IsolatedProfile is retained as an alias for the v2 sandbox profile.
+type IsolatedProfile = SandboxProfile
+
+// HomeProfile controls the container home directory and directory shares.
 type HomeProfile struct {
-	Mode   string        `json:"mode"`
-	Shares []VolumeMount `json:"shares"`
+	Mode   string  `json:"mode"`
+	Shares []Share `json:"shares"`
 }
 
-// VolumeMount is one host folder bind-mounted into the container.
+// VolumeMount is the legacy v1 volume entry, kept for v1 migration and
+// legacy snapshot compatibility. New v2 profiles use HomeProfile.Shares.
 type VolumeMount struct {
 	Source   string `json:"source"`
 	Target   string `json:"target"`
 	ReadOnly bool   `json:"read_only"`
+}
+
+// SSHAgentProfile is a schema stub for a future mediated SSH agent proxy.
+// Enabling it is rejected until a proxy exists; the host agent socket is
+// never mounted.
+type SSHAgentProfile struct {
+	Enabled bool `json:"enabled"`
 }
 
 // DisplayProfile controls graphical socket forwarding.
@@ -183,7 +254,7 @@ type DevicesProfile struct {
 	ALSA        bool `json:"alsa"`
 }
 
-// DBusProfile is the filtered D-Bus proxy policy for isolated containers.
+// DBusProfile is the filtered D-Bus proxy policy for sandbox containers.
 // Allow is the --talk allowlist passed to xdg-dbus-proxy; Own is the opt-in
 // --own allowlist (empty by default, no --own emitted unless configured).
 // The proxy always connects only to the host session bus; system bus or
@@ -277,23 +348,155 @@ func (d *DBusProfile) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// Default returns the built-in defaults with the hardened profile as default.
+// Default returns the built-in schema v2 defaults with the "default"
+// profile selected.
 func Default() Profile {
 	return Profile{
 		Version:        Version,
-		DefaultProfile: ProfileIsolated,
-		Isolated:       DefaultIsolated(),
+		DefaultProfile: ProfileDefault,
+		Default:        DefaultDefault(),
+		Strict:         DefaultStrict(),
 		Classic: ClassicProfile{
-			Preset: ProfileClassic,
+			Preset:    ProfileClassic,
+			Isolation: IsolationReduced,
 		},
 	}
 }
 
-// DefaultIsolated returns the isolated profile defaults.
-func DefaultIsolated() IsolatedProfile {
-	return IsolatedProfile{
+// DefaultStrict returns the strict sandbox profile defaults: isolated
+// dotfiles with zero automatic host folder shares.
+func DefaultStrict() SandboxProfile {
+	return SandboxProfile{
 		Network: NetworkPasta,
+		ShmSize: DefaultShmSize,
 		Home: HomeProfile{
+			Mode:   HomeModeIsolated,
+			Shares: []Share{},
+		},
+		Display: DisplayProfile{
+			Wayland: true,
+			X11:     false,
+		},
+		Audio: AudioProfile{
+			PipeWire: true,
+			Pulse:    true,
+		},
+		Devices: DevicesProfile{
+			GPU: true,
+		},
+		DBus: DBusProfile{
+			Mode:  DBusModeProxy,
+			Allow: DefaultDBusTalkAllowlist(),
+			Own:   []string{},
+		},
+		SSHAgent:     SSHAgentProfile{Enabled: false},
+		Privileged:   false,
+		ExtraVolumes: []VolumeMount{},
+	}
+}
+
+// DefaultDefault returns the default sandbox profile defaults: isolated
+// dotfiles plus the visible host home folders mounted read-write at
+// matching /home/<user>/<Folder> paths.
+func DefaultDefault() SandboxProfile {
+	p := DefaultStrict()
+	p.Home.Shares = DefaultHomeShares()
+	return p
+}
+
+// DefaultIsolated returns the legacy isolated profile defaults (now strict).
+func DefaultIsolated() SandboxProfile {
+	return DefaultStrict()
+}
+
+// SandboxFor returns the configured sandbox profile for kind.
+func (p Profile) SandboxFor(kind string) (SandboxProfile, error) {
+	switch kind {
+	case ProfileDefault:
+		return p.Default, nil
+	case ProfileStrict, ProfileIsolated:
+		return p.Strict, nil
+	default:
+		return SandboxProfile{}, fmt.Errorf("invalid sandbox profile %q (want default or strict)", kind)
+	}
+}
+
+func normalizeSandbox(sp *SandboxProfile) {
+	if sp.Home.Shares == nil {
+		sp.Home.Shares = []Share{}
+	}
+	if sp.ExtraVolumes == nil {
+		sp.ExtraVolumes = []VolumeMount{}
+	}
+	if sp.DBus.Allow == nil {
+		sp.DBus.Allow = DefaultDBusTalkAllowlist()
+	}
+	if sp.DBus.Own == nil {
+		sp.DBus.Own = []string{}
+	}
+	if sp.ShmSize == "" {
+		sp.ShmSize = DefaultShmSize
+	}
+}
+
+func normalize(p *Profile) {
+	normalizeSandbox(&p.Default)
+	normalizeSandbox(&p.Strict)
+	if p.Classic.Preset == "" {
+		p.Classic.Preset = ProfileClassic
+	}
+	if p.Classic.Isolation == "" {
+		p.Classic.Isolation = IsolationReduced
+	}
+}
+
+func decodeStrict(data []byte, v any) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		return err
+	}
+	var extra any
+	if err := dec.Decode(&extra); err == nil {
+		return errors.New("unexpected trailing JSON data")
+	} else if !errors.Is(err, io.EOF) {
+		return err
+	}
+	return nil
+}
+
+// v1 schema structures used only for in-memory migration.
+type v1Profile struct {
+	Version        int               `json:"version"`
+	DefaultProfile string            `json:"default_profile"`
+	Isolated       v1IsolatedProfile `json:"isolated"`
+	Classic        v1ClassicProfile  `json:"classic"`
+}
+
+type v1ClassicProfile struct {
+	Preset string `json:"preset"`
+}
+
+type v1IsolatedProfile struct {
+	Network      string         `json:"network"`
+	Home         v1HomeProfile  `json:"home"`
+	Display      DisplayProfile `json:"display"`
+	Audio        AudioProfile   `json:"audio"`
+	Devices      DevicesProfile `json:"devices"`
+	DBus         DBusProfile    `json:"dbus"`
+	Privileged   bool           `json:"privileged"`
+	ExtraVolumes []VolumeMount  `json:"extra_volumes"`
+}
+
+type v1HomeProfile struct {
+	Mode   string        `json:"mode"`
+	Shares []VolumeMount `json:"shares"`
+}
+
+func v1DefaultIsolated() v1IsolatedProfile {
+	return v1IsolatedProfile{
+		Network: NetworkPasta,
+		Home: v1HomeProfile{
 			Mode:   HomeModeIsolated,
 			Shares: []VolumeMount{},
 		},
@@ -318,38 +521,97 @@ func DefaultIsolated() IsolatedProfile {
 	}
 }
 
-func normalize(p *Profile) {
-	if p.Isolated.Home.Shares == nil {
-		p.Isolated.Home.Shares = []VolumeMount{}
+func migrateV1Volume(v VolumeMount, realHome string, label string) (Share, error) {
+	mode := ShareModeRW
+	if v.ReadOnly {
+		mode = ShareModeRO
 	}
-	if p.Isolated.ExtraVolumes == nil {
-		p.Isolated.ExtraVolumes = []VolumeMount{}
+	share := Share{Source: v.Source, Mode: mode, Target: v.Target}
+	// Resolve without the explicit target to find the canonical
+	// path-preserving target.
+	plain := Share{Source: v.Source, Mode: mode}
+	plainResolved, err := resolveShare(plain, realHome)
+	if err != nil {
+		return Share{}, fmt.Errorf("migrate v1 %s: %w", label, err)
 	}
-	if p.Isolated.DBus.Allow == nil {
-		p.Isolated.DBus.Allow = DefaultDBusTalkAllowlist()
+	if v.Target == "" || v.Target == plainResolved.Target {
+		return Share{Source: v.Source, Mode: mode, Target: v.Target}, nil
 	}
-	if p.Isolated.DBus.Own == nil {
-		p.Isolated.DBus.Own = []string{}
+	// A v1 target that passed v1 validation but is not path-preserving is
+	// preserved as an explicit legacy target instead of silently changing or
+	// exposing it. Its source is still validated as a home directory.
+	share.Legacy = true
+	if _, err := resolveShare(share, realHome); err != nil {
+		return Share{}, fmt.Errorf("migrate v1 %s: %w", label, err)
 	}
+	return share, nil
 }
 
-func decodeStrict(data []byte, v any) error {
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(v); err != nil {
-		return err
+func migrateV1(data []byte, realHome string) (Profile, error) {
+	v1 := v1Profile{
+		Version:        1,
+		DefaultProfile: ProfileIsolated,
+		Isolated:       v1DefaultIsolated(),
+		Classic:        v1ClassicProfile{Preset: ProfileClassic},
 	}
-	var extra any
-	if err := dec.Decode(&extra); err == nil {
-		return errors.New("unexpected trailing JSON data")
-	} else if !errors.Is(err, io.EOF) {
-		return err
+	if err := decodeStrict(data, &v1); err != nil {
+		return Profile{}, err
 	}
-	return nil
+	var defaultProfile string
+	switch v1.DefaultProfile {
+	case "", ProfileIsolated:
+		defaultProfile = ProfileStrict
+	case ProfileClassic:
+		defaultProfile = ProfileClassic
+	default:
+		return Profile{}, fmt.Errorf("invalid v1 default_profile %q (want isolated or classic)", v1.DefaultProfile)
+	}
+	if v1.Isolated.Home.Mode != HomeModeIsolated {
+		return Profile{}, fmt.Errorf("v1 home mode %q is not supported in non-classic schema v2 (use isolated or select classic)", v1.Isolated.Home.Mode)
+	}
+	sp := SandboxProfile{
+		Network: v1.Isolated.Network,
+		ShmSize: DefaultShmSize,
+		Home: HomeProfile{
+			Mode:   HomeModeIsolated,
+			Shares: []Share{},
+		},
+		Display:      v1.Isolated.Display,
+		Audio:        v1.Isolated.Audio,
+		Devices:      v1.Isolated.Devices,
+		DBus:         v1.Isolated.DBus,
+		SSHAgent:     SSHAgentProfile{Enabled: false},
+		Privileged:   v1.Isolated.Privileged,
+		ExtraVolumes: []VolumeMount{},
+	}
+	for i, v := range v1.Isolated.Home.Shares {
+		share, err := migrateV1Volume(v, realHome, fmt.Sprintf("home.shares[%d]", i))
+		if err != nil {
+			return Profile{}, err
+		}
+		sp.Home.Shares = append(sp.Home.Shares, share)
+	}
+	for i, v := range v1.Isolated.ExtraVolumes {
+		share, err := migrateV1Volume(v, realHome, fmt.Sprintf("extra_volumes[%d]", i))
+		if err != nil {
+			return Profile{}, err
+		}
+		sp.Home.Shares = append(sp.Home.Shares, share)
+	}
+	p := Default()
+	p.DefaultProfile = defaultProfile
+	p.Strict = sp
+	normalize(&p)
+	if err := p.Validate(realHome); err != nil {
+		return Profile{}, err
+	}
+	return p, nil
 }
 
 // Load reads and validates a profile configuration. A missing file returns
-// the built-in defaults.
+// the built-in schema v2 defaults. Version 1 configs are migrated in memory
+// (old isolated -> strict, old default_profile isolated -> strict) without
+// rewriting the file.
 func Load(path, realHome string) (Profile, error) {
 	p := Default()
 	if path == "" {
@@ -362,15 +624,38 @@ func Load(path, realHome string) (Profile, error) {
 		}
 		return p, fmt.Errorf("read profile config %s: %w", path, err)
 	}
-	p = Default()
-	if err := decodeStrict(data, &p); err != nil {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
 		return Profile{}, fmt.Errorf("parse profile config %s: %w", path, err)
 	}
-	normalize(&p)
-	if err := p.Validate(realHome); err != nil {
-		return Profile{}, fmt.Errorf("validate profile config %s: %w", path, err)
+	versionRaw, ok := raw["version"]
+	if !ok {
+		return Profile{}, fmt.Errorf("parse profile config %s: missing schema version", path)
 	}
-	return p, nil
+	var version int
+	if err := json.Unmarshal(versionRaw, &version); err != nil {
+		return Profile{}, fmt.Errorf("parse profile config %s: invalid schema version: %w", path, err)
+	}
+	switch version {
+	case 1:
+		p, err = migrateV1(data, realHome)
+		if err != nil {
+			return Profile{}, fmt.Errorf("migrate profile config %s: %w", path, err)
+		}
+		return p, nil
+	case Version:
+		p = Default()
+		if err := decodeStrict(data, &p); err != nil {
+			return Profile{}, fmt.Errorf("parse profile config %s: %w", path, err)
+		}
+		normalize(&p)
+		if err := p.Validate(realHome); err != nil {
+			return Profile{}, fmt.Errorf("validate profile config %s: %w", path, err)
+		}
+		return p, nil
+	default:
+		return Profile{}, fmt.Errorf("unsupported profile schema version %d (want %d or legacy 1)", version, Version)
+	}
 }
 
 // EnsureConfig writes the default profile configuration if it does not exist.
@@ -392,6 +677,7 @@ func EnsureConfig(path string) (bool, error) {
 
 // Save atomically writes a profile configuration (mode 0600).
 func Save(path string, p Profile) error {
+	normalize(&p)
 	data, err := json.MarshalIndent(p, "", "  ")
 	if err != nil {
 		return err
@@ -438,47 +724,67 @@ func (p Profile) Validate(realHome string) error {
 		return fmt.Errorf("unsupported profile schema version %d (want %d)", p.Version, Version)
 	}
 	switch p.DefaultProfile {
-	case ProfileIsolated, ProfileClassic:
+	case ProfileDefault, ProfileStrict, ProfileClassic:
 	default:
-		return fmt.Errorf("invalid default_profile %q (want isolated or classic)", p.DefaultProfile)
+		return fmt.Errorf("invalid default_profile %q (want default, strict or classic)", p.DefaultProfile)
 	}
-	if p.Classic.Preset != "" && p.Classic.Preset != ProfileClassic {
+	switch p.Classic.Preset {
+	case "", ProfileClassic:
+	default:
 		return fmt.Errorf("invalid classic preset %q", p.Classic.Preset)
 	}
-	return p.Isolated.Validate(realHome)
+	switch p.Classic.Isolation {
+	case "", IsolationReduced:
+	default:
+		return fmt.Errorf("invalid classic isolation %q (want %q)", p.Classic.Isolation, IsolationReduced)
+	}
+	if err := p.Default.Validate(realHome); err != nil {
+		return fmt.Errorf("default profile: %w", err)
+	}
+	if err := p.Strict.Validate(realHome); err != nil {
+		return fmt.Errorf("strict profile: %w", err)
+	}
+	return nil
 }
 
-// Validate checks isolated profile fields and volume paths.
-func (ip IsolatedProfile) Validate(realHome string) error {
-	switch ip.Network {
+// Validate checks a sandbox profile's fields and share paths.
+func (sp SandboxProfile) Validate(realHome string) error {
+	switch sp.Network {
 	case NetworkPasta, NetworkHost:
 	default:
-		return fmt.Errorf("invalid network %q (want pasta or host)", ip.Network)
+		return fmt.Errorf("invalid network %q (want pasta or host)", sp.Network)
 	}
-	switch ip.Home.Mode {
-	case HomeModeIsolated, HomeModeHost:
-	default:
-		return fmt.Errorf("invalid home mode %q (want isolated or host)", ip.Home.Mode)
+	if err := ValidateShmSize(sp.ShmSize); err != nil {
+		return err
 	}
-	if ip.Privileged {
-		return errors.New("privileged mode is not allowed in the isolated profile")
+	if sp.Home.Mode != HomeModeIsolated {
+		if sp.Home.Mode == HomeModeHost {
+			return errors.New("home mode \"host\" is not allowed in non-classic profiles; use classic for full host sharing")
+		}
+		return fmt.Errorf("invalid home mode %q (want isolated)", sp.Home.Mode)
 	}
-	if ip.Devices.Input {
-		return errors.New("raw input devices are not allowed in the isolated profile")
+	if sp.SSHAgent.Enabled {
+		return errors.New("ssh_agent.enabled is not implemented yet (no SSH agent proxy; the host SSH agent is never mounted)")
 	}
-	switch ip.DBus.Mode {
+	if sp.Privileged {
+		return errors.New("privileged mode is not allowed in sandbox profiles")
+	}
+	if sp.Devices.Input {
+		return errors.New("raw input devices are not allowed in sandbox profiles")
+	}
+	switch sp.DBus.Mode {
 	case DBusModeProxy, DBusModeNone:
 	default:
-		return fmt.Errorf("invalid dbus mode %q (want proxy or none)", ip.DBus.Mode)
+		return fmt.Errorf("invalid dbus mode %q (want proxy or none)", sp.DBus.Mode)
 	}
-	if len(ip.DBus.Allow) > maxDBusAllow {
-		return fmt.Errorf("dbus allowlist has %d entries (max %d)", len(ip.DBus.Allow), maxDBusAllow)
+	if len(sp.DBus.Allow) > maxDBusAllow {
+		return fmt.Errorf("dbus allowlist has %d entries (max %d)", len(sp.DBus.Allow), maxDBusAllow)
 	}
-	if len(ip.DBus.Own) > maxDBusAllow {
-		return fmt.Errorf("dbus own list has %d entries (max %d)", len(ip.DBus.Own), maxDBusAllow)
+	if len(sp.DBus.Own) > maxDBusAllow {
+		return fmt.Errorf("dbus own list has %d entries (max %d)", len(sp.DBus.Own), maxDBusAllow)
 	}
 	seenDBus := map[string]bool{}
-	for _, name := range ip.DBus.Allow {
+	for _, name := range sp.DBus.Allow {
 		if err := validateDBusPolicyName(name); err != nil {
 			return fmt.Errorf("dbus allowlist: %w", err)
 		}
@@ -488,7 +794,7 @@ func (ip IsolatedProfile) Validate(realHome string) error {
 		seenDBus[name] = true
 	}
 	seenOwn := map[string]bool{}
-	for _, name := range ip.DBus.Own {
+	for _, name := range sp.DBus.Own {
 		if err := validateDBusPolicyName(name); err != nil {
 			return fmt.Errorf("dbus own list: %w", err)
 		}
@@ -497,67 +803,57 @@ func (ip IsolatedProfile) Validate(realHome string) error {
 		}
 		seenOwn[name] = true
 	}
-	if len(ip.Home.Shares) > maxVolumes {
-		return fmt.Errorf("too many home shares (%d, max %d)", len(ip.Home.Shares), maxVolumes)
+	if len(sp.ExtraVolumes) > 0 {
+		return errors.New("extra_volumes is not supported in schema v2; add directory shares to home.shares")
 	}
-	if len(ip.ExtraVolumes) > maxVolumes {
-		return fmt.Errorf("too many extra volumes (%d, max %d)", len(ip.ExtraVolumes), maxVolumes)
+	if len(sp.Home.Shares) > maxVolumes {
+		return fmt.Errorf("too many home shares (%d, max %d)", len(sp.Home.Shares), maxVolumes)
 	}
-	seenTargets := map[string]bool{}
-	seenSources := map[string]bool{}
-	validateList := func(list []VolumeMount, label string) error {
-		for i, v := range list {
-			canon, err := validateVolume(v, realHome)
-			if err != nil {
-				return fmt.Errorf("%s[%d]: %w", label, i, err)
-			}
-			if seenTargets[v.Target] {
-				return fmt.Errorf("%s[%d]: duplicate target %q", label, i, v.Target)
-			}
-			seenTargets[v.Target] = true
-			if seenSources[canon] {
-				return fmt.Errorf("%s[%d]: duplicate source %q", label, i, v.Source)
-			}
-			seenSources[canon] = true
+	if realHome == "" {
+		if err := ValidateShareSyntax(sp.Home.Shares); err != nil {
+			return fmt.Errorf("home.shares: %w", err)
 		}
 		return nil
 	}
-	if err := validateList(ip.Home.Shares, "home.shares"); err != nil {
-		return err
-	}
-	if err := validateList(ip.ExtraVolumes, "extra_volumes"); err != nil {
-		return err
+	if _, err := ResolveShares(realHome, sp.Home.Shares); err != nil {
+		return fmt.Errorf("home.shares: %w", err)
 	}
 	return nil
 }
 
-// Canonicalize returns a copy of the profile with every volume source
+// CanonicalizeSandbox returns a copy of sp with every share source resolved
+// to its canonical path after validation, deterministically ordered.
+func CanonicalizeSandbox(sp SandboxProfile, realHome string) (SandboxProfile, error) {
+	if err := sp.Validate(realHome); err != nil {
+		return SandboxProfile{}, err
+	}
+	out := sp
+	out.DBus.Allow = append([]string(nil), sp.DBus.Allow...)
+	out.DBus.Own = append([]string(nil), sp.DBus.Own...)
+	shares, err := CanonicalizeShares(realHome, sp.Home.Shares)
+	if err != nil {
+		return SandboxProfile{}, err
+	}
+	out.Home.Shares = shares
+	out.ExtraVolumes = []VolumeMount{}
+	normalizeSandbox(&out)
+	return out, nil
+}
+
+// Canonicalize returns a copy of the profile with every share source
 // resolved to its canonical path after validation.
 func (p Profile) Canonicalize(realHome string) (Profile, error) {
 	if err := p.Validate(realHome); err != nil {
 		return Profile{}, err
 	}
 	out := p
-	out.Isolated.Home.Shares = append([]VolumeMount(nil), p.Isolated.Home.Shares...)
-	out.Isolated.ExtraVolumes = append([]VolumeMount(nil), p.Isolated.ExtraVolumes...)
-	resolve := func(list []VolumeMount) ([]VolumeMount, error) {
-		res := make([]VolumeMount, 0, len(list))
-		for _, v := range list {
-			canon, err := canonicalSource(v.Source, realHome)
-			if err != nil {
-				return nil, err
-			}
-			v.Source = canon
-			res = append(res, v)
-		}
-		return res, nil
-	}
+	out.Classic = p.Classic
 	var err error
-	if out.Isolated.Home.Shares, err = resolve(out.Isolated.Home.Shares); err != nil {
-		return Profile{}, err
+	if out.Default, err = CanonicalizeSandbox(p.Default, realHome); err != nil {
+		return Profile{}, fmt.Errorf("default profile: %w", err)
 	}
-	if out.Isolated.ExtraVolumes, err = resolve(out.Isolated.ExtraVolumes); err != nil {
-		return Profile{}, err
+	if out.Strict, err = CanonicalizeSandbox(p.Strict, realHome); err != nil {
+		return Profile{}, fmt.Errorf("strict profile: %w", err)
 	}
 	normalize(&out)
 	return out, nil
@@ -598,43 +894,10 @@ func isSensitiveRel(rel string) bool {
 		}
 	}
 	switch parts[0] {
-	case "snap":
+	case "snap", "bin":
 		return true
 	}
 	return false
-}
-
-func canonicalSource(source, realHome string) (string, error) {
-	if source == "" || containsNUL(source) || !filepath.IsAbs(source) || containsDotDot(source) {
-		return "", fmt.Errorf("invalid source path %q", source)
-	}
-	if filepath.Clean(source) != source {
-		return "", fmt.Errorf("source path %q is not clean", source)
-	}
-	home, err := canonicalRealHome(realHome)
-	if err != nil {
-		return "", err
-	}
-	canon, err := filepath.EvalSymlinks(source)
-	if err != nil {
-		return "", fmt.Errorf("resolve source %q: %w", source, err)
-	}
-	canon = filepath.Clean(canon)
-	rel, err := filepath.Rel(home, canon)
-	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-		return "", fmt.Errorf("source %q is not under real home %q", source, realHome)
-	}
-	if isSensitiveRel(rel) {
-		return "", fmt.Errorf("source %q is a sensitive path", source)
-	}
-	info, err := os.Stat(canon)
-	if err != nil {
-		return "", fmt.Errorf("stat source %q: %w", source, err)
-	}
-	if !info.IsDir() {
-		return "", fmt.Errorf("source %q is not a directory", source)
-	}
-	return canon, nil
 }
 
 func validTarget(target string) error {
@@ -653,9 +916,6 @@ func validTarget(target string) error {
 			return fmt.Errorf("target path %q is reserved", target)
 		}
 	}
-	// Reject /home and a top-level home directory target (for example
-	// /home/alice) so a share cannot shadow the container home; subfolders
-	// under a user home are allowed.
 	if target == "/home" {
 		return fmt.Errorf("target path %q is reserved", target)
 	}
@@ -666,15 +926,4 @@ func validTarget(target string) error {
 		}
 	}
 	return nil
-}
-
-func validateVolume(v VolumeMount, realHome string) (string, error) {
-	canon, err := canonicalSource(v.Source, realHome)
-	if err != nil {
-		return "", err
-	}
-	if err := validTarget(v.Target); err != nil {
-		return "", err
-	}
-	return canon, nil
 }

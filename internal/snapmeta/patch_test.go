@@ -198,18 +198,36 @@ func TestDistroboxSnapPatchAppliesAndGuardsIsolatedProfile(t *testing.T) {
 		"application export is disabled in the isolated profile",
 		"not allowed in the isolated profile",
 		"/run/host/*",
+		"*/.config/autostart",
+		"*/.local/share/applications",
 	} {
 		if !strings.Contains(exportScript, want) {
 			t.Errorf("patched distrobox-export missing %q", want)
 		}
 	}
 	cm := read("pkg/containermanager/containermanager.go")
-	if !strings.Contains(cm, "func FilterIsolatedEnvVars() []string") || !strings.Contains(cm, "ProfileLabelKey") {
-		t.Errorf("patched containermanager missing isolated env filtering/labels")
+	for _, want := range []string{
+		"func FilterIsolatedEnvVars() []string",
+		"ProfileLabelKey",
+		`ProfileDefault  = "default"`,
+		`ProfileStrict   = "strict"`,
+		`ProfileIsolated = "isolated"`,
+	} {
+		if !strings.Contains(cm, want) {
+			t.Errorf("patched containermanager missing %q", want)
+		}
 	}
 	podman := read("pkg/containermanager/providers/podman.go")
-	if !strings.Contains(podman, "FilterIsolatedEnvVars") || !strings.Contains(podman, "containerConfig.Labels[containermanager.ProfileLabelKey]") {
-		t.Errorf("patched podman provider missing isolated routing")
+	for _, want := range []string{
+		"FilterIsolatedEnvVars",
+		"containerConfig.Labels[containermanager.ProfileLabelKey]",
+		"containermanager.ProfileDefault",
+		"containermanager.ProfileStrict",
+		"containermanager.ProfileIsolated",
+	} {
+		if !strings.Contains(podman, want) {
+			t.Errorf("patched podman provider missing %q", want)
+		}
 	}
 	for _, want := range []string{
 		`"DEBIAN_FRONTEND=noninteractive"`,

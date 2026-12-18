@@ -871,12 +871,12 @@ func (m *Manager) scanOnce() {
 				_ = os.RemoveAll(filepath.Join(containersDir, container))
 				continue
 			}
-			if snap.Profile == profile.ProfileIsolated && snap.Isolated != nil &&
-				snap.Isolated.DBus.Mode == profile.DBusModeProxy {
-				if _, err := m.Ensure(ctx, container, snap.Isolated.DBus); err != nil {
+			if profile.IsSandboxProfile(snap.Profile) && snap.Sandbox != nil &&
+				snap.Sandbox.DBus.Mode == profile.DBusModeProxy {
+				if _, err := m.Ensure(ctx, container, snap.Sandbox.DBus); err != nil {
 					m.logger.Printf("dbus-proxy scan: ensure %q: %v", container, err)
 				}
-			} else if snap.Profile == profile.ProfileIsolated {
+			} else if profile.IsSandboxProfile(snap.Profile) {
 				// dbus.mode=none (or no proxy policy): remove any proxy
 				// state. Snapshot says the container has no proxy mount.
 				m.Remove(container)

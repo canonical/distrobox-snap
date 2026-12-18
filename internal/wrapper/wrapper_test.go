@@ -25,11 +25,13 @@ func TestExtractProfile(t *testing.T) {
 		wantErr   bool
 	}{
 		{"absent", []string{"--name", "box"}, "", []string{"--name", "box"}, false},
-		{"space isolated", []string{"--profile", "isolated", "--name", "box"}, "isolated", []string{"--name", "box"}, false},
+		{"space default", []string{"--profile", "default", "--name", "box"}, "default", []string{"--name", "box"}, false},
+		{"space strict", []string{"--profile", "strict", "--name", "box"}, "strict", []string{"--name", "box"}, false},
+		{"legacy isolated alias", []string{"--profile", "isolated", "--name", "box"}, "strict", []string{"--name", "box"}, false},
 		{"equals classic", []string{"--name=box", "--profile=classic"}, "classic", []string{"--name=box"}, false},
 		{"invalid", []string{"--profile", "other"}, "", nil, true},
 		{"missing value", []string{"--profile"}, "", nil, true},
-		{"duplicate", []string{"--profile=isolated", "--profile", "classic"}, "", nil, true},
+		{"duplicate", []string{"--profile=default", "--profile", "classic"}, "", nil, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -109,7 +111,7 @@ func TestClassicCreateArgsInjectsLabels(t *testing.T) {
 		"--label distrobox.version=2",
 		"--label distrobox.unshare_groups=0",
 		"--label distrobox.snap.profile=classic",
-		"--label distrobox.snap.profile.schema=1",
+		"--label distrobox.snap.profile.schema=2",
 	} {
 		if !strings.Contains(flags, want) {
 			t.Errorf("classic additional flags %q missing %q", flags, want)
@@ -126,7 +128,7 @@ func TestPlanCreateSelectsProfile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if plan.Profile != profile.ProfileIsolated || plan.Isolated == nil || plan.Isolated.Name != "box" {
+	if plan.Profile != profile.ProfileDefault || plan.Isolated == nil || plan.Isolated.Name != "box" || plan.Isolated.Profile != profile.ProfileDefault {
 		t.Fatalf("default plan = %+v", plan)
 	}
 	plan, err = wrapper.PlanCreate([]string{"--profile", "classic", "--name", "box", "--image", "img:1"}, cfg)
@@ -148,11 +150,25 @@ func TestPlanCreateSelectsProfile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if plan.Profile != profile.ProfileIsolated {
-		t.Fatalf("explicit isolated override plan = %+v", plan)
+	if plan.Profile != profile.ProfileStrict || plan.Isolated == nil || plan.Isolated.Profile != profile.ProfileStrict {
+		t.Fatalf("legacy isolated alias plan = %+v", plan)
 	}
-	if _, err := wrapper.PlanCreate([]string{"--profile", "isolated", "--init", "--name", "box"}, cfg); err == nil {
-		t.Fatal("PlanCreate accepted unsupported isolated flag")
+	plan, err = wrapper.PlanCreate([]string{"--profile", "strict", "--name", "box", "--image", "img:1"}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.Profile != profile.ProfileStrict {
+		t.Fatalf("explicit strict plan = %+v", plan)
+	}
+	plan, err = wrapper.PlanCreate([]string{"--profile", "default", "--name", "box", "--image", "img:1"}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.Profile != profile.ProfileDefault {
+		t.Fatalf("explicit default plan = %+v", plan)
+	}
+	if _, err := wrapper.PlanCreate([]string{"--profile", "strict", "--init", "--name", "box"}, cfg); err == nil {
+		t.Fatal("PlanCreate accepted unsupported sandbox flag")
 	}
 }
 
@@ -211,11 +227,11 @@ func writeProfileConfig(t *testing.T, env snapenv.Env, p profile.Profile) {
 func TestRunIsolatedCreateUsesSharedCreator(t *testing.T) {
 	env := wrapperTestEnv(t)
 	p := profile.Default()
-	p.Isolated.Devices.GPU = false
-	p.Isolated.Display.Wayland = false
-	p.Isolated.Audio.PipeWire = false
-	p.Isolated.Audio.Pulse = false
-	p.Isolated.DBus.Mode = profile.DBusModeNone
+	p.Default.Devices.GPU = false
+	p.Default.Display.Wayland = false
+	p.Default.Audio.PipeWire = false
+	p.Default.Audio.Pulse = false
+	p.Default.DBus.Mode = profile.DBusModeNone
 	writeProfileConfig(t, env, p)
 	runner := &fakeRunner{handle: func(argv []string) isolated.RunResult {
 		switch {
@@ -249,7 +265,8 @@ func TestRunIsolatedCreateUsesSharedCreator(t *testing.T) {
 	}
 	joined := strings.Join(create.argv, " ")
 	for _, want := range []string{
-		"--name devbox", "--label distrobox.snap.profile=isolated",
+		"--name devbox", "--label distrobox.snap.profile=default",
+		"--label distrobox.snap.profile.schema=2",
 		"--label manager=distrobox", "--userns keep-id:size=65536",
 		"--cap-add SYS_ADMIN", "--entrypoint /usr/bin/entrypoint",
 	} {
@@ -283,11 +300,11 @@ func TestRunIsolatedCreateUsesSharedCreator(t *testing.T) {
 func TestRunIsolatedCreatePullsMissingImageAndRejectsExistingContainer(t *testing.T) {
 	env := wrapperTestEnv(t)
 	p := profile.Default()
-	p.Isolated.Devices.GPU = false
-	p.Isolated.Display.Wayland = false
-	p.Isolated.Audio.PipeWire = false
-	p.Isolated.Audio.Pulse = false
-	p.Isolated.DBus.Mode = profile.DBusModeNone
+	p.Default.Devices.GPU = false
+	p.Default.Display.Wayland = false
+	p.Default.Audio.PipeWire = false
+	p.Default.Audio.Pulse = false
+	p.Default.DBus.Mode = profile.DBusModeNone
 	writeProfileConfig(t, env, p)
 
 	var imageExists = 1
@@ -450,5 +467,81 @@ func TestWaitForProxySocketAndDBusProxy(t *testing.T) {
 	defer ln.Close()
 	if err := wrapper.WaitForDBusProxy(ctx, env, "box", runtimeBase, time.Second); err != nil {
 		t.Fatalf("proxy mode wait = %v", err)
+	}
+}
+
+func TestReconcileForEnterRecreatesChangedV2SharesAndSkipsLegacyLabels(t *testing.T) {
+	env := wrapperTestEnv(t)
+	documents := filepath.Join(env.RealHome, "Documents")
+	if err := os.MkdirAll(documents, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oldProfile := profile.DefaultStrict()
+	oldProfile.Devices.GPU = false
+	oldProfile.Display.Wayland = false
+	oldProfile.Audio.PipeWire = false
+	oldProfile.Audio.Pulse = false
+	oldProfile.DBus.Mode = profile.DBusModeNone
+	oldProfile.Home.Shares = []profile.Share{{Source: "Documents", Mode: profile.ShareModeRW}}
+	cfg := profile.Default()
+	cfg.Default = oldProfile
+	writeProfileConfig(t, env, cfg)
+	rt := profile.Runtime{UID: 1000, User: "alice", UserHome: "/home/alice", HostHome: env.RealHome}
+	oldHash, err := isolated.ComputeConfigHash(env.RealHome, profile.ProfileDefault, oldProfile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapPath, _ := env.ContainerProfilePath("box")
+	if err := profile.SaveSnapshot(snapPath, profile.NewSnapshot("box", "img:1", profile.ProfileDefault, oldProfile, rt, oldHash)); err != nil {
+		t.Fatal(err)
+	}
+	newProfile := oldProfile
+	newProfile.Home.Shares = []profile.Share{{Source: "Documents", Mode: profile.ShareModeRO}}
+	cfg.Default = newProfile
+	writeProfileConfig(t, env, cfg)
+
+	removed, created := false, false
+	runner := &fakeRunner{handle: func(argv []string) isolated.RunResult {
+		cmd := strings.Join(argv, " ")
+		switch {
+		case cmd == env.PodmanWrapperPath()+" inspect --type container --format json box":
+			return isolated.RunResult{Stdout: `[{"Config":{"Labels":{"distrobox.snap.profile":"default","distrobox.snap.profile.schema":"2"}}}]`}
+		case cmd == env.PodmanWrapperPath()+" image exists img:1":
+			return isolated.RunResult{}
+		case cmd == env.PodmanWrapperPath()+" rm -f box":
+			removed = true
+			return isolated.RunResult{}
+		case !created && strings.HasPrefix(cmd, env.PodmanWrapperPath()+" create "):
+			if !removed {
+				t.Fatalf("create before rm")
+			}
+			created = true
+			if !strings.Contains(cmd, "--volume "+documents+":/home/alice/Documents:ro,rprivate") {
+				t.Errorf("recreated argv missing ro share: %s", cmd)
+			}
+			return isolated.RunResult{}
+		default:
+			t.Fatalf("unexpected command %v", argv)
+			return isolated.RunResult{}
+		}
+	}}
+	if err := wrapper.ReconcileForEnter(context.Background(), env, []string{"DISTROBOX_SNAP_APP=distrobox", "HOME=" + env.RealHome}, "box", runner); err != nil {
+		t.Fatal(err)
+	}
+	if !removed || !created {
+		t.Fatalf("reconcile calls removed=%v created=%v", removed, created)
+	}
+
+	// Legacy isolated label is never auto-recreated, even with a changed hash.
+	legacy := &fakeRunner{handle: func(argv []string) isolated.RunResult {
+		cmd := strings.Join(argv, " ")
+		if cmd == env.PodmanWrapperPath()+" inspect --type container --format json box" {
+			return isolated.RunResult{Stdout: `[{"Config":{"Labels":{"distrobox.snap.profile":"isolated"}}}]`}
+		}
+		t.Fatalf("legacy label triggered command %v", argv)
+		return isolated.RunResult{}
+	}}
+	if err := wrapper.ReconcileForEnter(context.Background(), env, []string{"DISTROBOX_SNAP_APP=distrobox", "HOME=" + env.RealHome}, "box", legacy); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -207,7 +207,7 @@ func (b DistroboxBackend) CommandWithEnv(container string, env []string) (*exec.
 	if err != nil {
 		return nil, err
 	}
-	if kind == profile.ProfileIsolated {
+	if profile.IsSandboxProfile(kind) {
 		return b.isolatedCommand(container, env, workDir)
 	}
 	bin := b.Binary
@@ -285,14 +285,14 @@ func (b DistroboxBackend) isolatedCommand(container string, env []string, workDi
 	if err != nil {
 		return nil, fmt.Errorf("load isolated profile snapshot for %q: %w", container, err)
 	}
-	if snapshot.Isolated == nil {
-		return nil, fmt.Errorf("isolated snapshot for %q has no isolated profile", container)
+	if snapshot.Sandbox == nil {
+		return nil, fmt.Errorf("sandbox snapshot for %q has no sandbox profile", container)
 	}
-	if snapshot.Isolated.DBus.Mode == profile.DBusModeProxy {
+	if snapshot.Sandbox.DBus.Mode == profile.DBusModeProxy {
 		if b.ProxyManager == nil {
 			return nil, errors.New("isolated D-Bus proxy manager is not configured")
 		}
-		if _, err := b.ProxyManager.Ensure(context.Background(), container, snapshot.Isolated.DBus); err != nil {
+		if _, err := b.ProxyManager.Ensure(context.Background(), container, snapshot.Sandbox.DBus); err != nil {
 			return nil, fmt.Errorf("start isolated D-Bus proxy for %q: %w", container, err)
 		}
 	} else if b.ProxyManager != nil {
@@ -392,8 +392,8 @@ func classifyProfileLabels(labels map[string]string) (string, error) {
 	switch kind {
 	case "", profile.ProfileClassic:
 		return profile.ProfileClassic, nil
-	case profile.ProfileIsolated:
-		return profile.ProfileIsolated, nil
+	case profile.ProfileDefault, profile.ProfileStrict, profile.ProfileIsolated:
+		return kind, nil
 	default:
 		return "", fmt.Errorf("unknown %s label %q", snapenv.LabelProfile, kind)
 	}
@@ -449,7 +449,16 @@ func (b DistroboxBackend) ensureContainer(container string, env []string) (strin
 		if err != nil {
 			return "", err
 		}
-		return classifyProfileLabels(labels)
+		kind, err := classifyProfileLabels(labels)
+		if err != nil {
+			return "", err
+		}
+		if kind == profile.ProfileDefault || kind == profile.ProfileStrict {
+			if err := b.reconcileExistingContainer(ctx, runner, podman, container, kind, env); err != nil {
+				return "", err
+			}
+		}
+		return kind, nil
 	case 1:
 		// Missing; clean any stale proxy state before the offline create path.
 		if b.ProxyManager != nil {
@@ -485,13 +494,17 @@ func (b DistroboxBackend) ensureContainer(container string, env []string) (strin
 		return "", fmt.Errorf("load toolbox profile config: %w", err)
 	}
 	switch cfg.DefaultProfile {
-	case profile.ProfileIsolated:
+	case profile.ProfileDefault, profile.ProfileStrict:
 		if b.SnapEnv == nil {
-			return "", errors.New("isolated profile requires snap environment paths")
+			return "", errors.New("sandbox profile requires snap environment paths")
 		}
 		canonical, err := cfg.Canonicalize(b.realHome())
 		if err != nil {
-			return "", fmt.Errorf("resolve isolated profile: %w", err)
+			return "", fmt.Errorf("resolve %s profile: %w", cfg.DefaultProfile, err)
+		}
+		sandbox, err := canonical.SandboxFor(cfg.DefaultProfile)
+		if err != nil {
+			return "", err
 		}
 		creator := &isolated.Creator{
 			Env:         *b.SnapEnv,
@@ -505,15 +518,15 @@ func (b DistroboxBackend) ensureContainer(container string, env []string) (strin
 			Timeout:     timeout,
 			Logger:      b.logger().Printf,
 		}
-		if err := creator.CreateWithProfile(ctx, isolated.CreateOptions{
+		if err := creator.CreateWithEffectiveProfile(ctx, isolated.CreateOptions{
 			Container:  container,
 			Image:      image,
 			SessionEnv: env,
-		}, canonical.Isolated); err != nil {
+		}, cfg.DefaultProfile, sandbox); err != nil {
 			return "", err
 		}
-		b.logger().Printf("auto-created isolated container %q from %q", container, image)
-		return profile.ProfileIsolated, nil
+		b.logger().Printf("auto-created %s-profile container %q from %q", cfg.DefaultProfile, container, image)
+		return cfg.DefaultProfile, nil
 	case profile.ProfileClassic:
 		res, err := runner.Run(ctx, []string{
 			distrobox, "create", "--name", container, "--image", image, "--yes",
@@ -529,6 +542,88 @@ func (b DistroboxBackend) ensureContainer(container string, env []string) (strin
 	default:
 		return "", fmt.Errorf("invalid default profile %q", cfg.DefaultProfile)
 	}
+}
+
+func (b DistroboxBackend) reconcileExistingContainer(ctx context.Context, runner CommandRunner, podman, container, kind string, env []string) error {
+	if b.SnapEnv == nil {
+		return nil
+	}
+	snapEnv := *b.SnapEnv
+	snapshotPath, err := snapEnv.ContainerProfilePath(container)
+	if err != nil {
+		return err
+	}
+	snapshot, err := profile.LoadSnapshot(snapshotPath, container, snapEnv.RealHome)
+	if err != nil {
+		// Leave missing/corrupt snapshots to isolatedCommand for a focused
+		// error; legacy containers without snapshots are never recreated.
+		return nil
+	}
+	if snapshot.Legacy || snapshot.ConfigHash == "" {
+		return nil
+	}
+	cfg, err := b.loadProfileConfig()
+	if err != nil {
+		return fmt.Errorf("load toolbox profile config: %w", err)
+	}
+	desired, err := cfg.SandboxFor(snapshot.Profile)
+	if err != nil {
+		return err
+	}
+	plan, err := isolated.PlanReconcile(snapshot, snapshot.Profile, desired, snapEnv.RealHome)
+	if err != nil {
+		return fmt.Errorf("plan reconcile container %q: %w", container, err)
+	}
+	if plan.Action != isolated.ReconcileRecreate {
+		return nil
+	}
+	image := snapshot.Image
+	if image == "" {
+		image = b.Image
+	}
+	if image == "" {
+		image = DefaultToolboxImage
+	}
+	// Verify the image is present before removing the existing container so
+	// a missing image can never destroy a working container.
+	res, err := runner.Run(ctx, []string{podman, "image", "exists", image}, env)
+	if err != nil {
+		return fmt.Errorf("check toolbox image %q: %w", image, err)
+	}
+	if res.ExitCode != 0 {
+		return fmt.Errorf("offline toolbox image %q is not present in local storage; cannot recreate container %q: %s", image, container, commandOutput(res))
+	}
+	if b.ProxyManager != nil {
+		b.ProxyManager.Stop(container)
+	}
+	res, err = runner.Run(ctx, []string{podman, "rm", "-f", container}, env)
+	if err != nil {
+		return fmt.Errorf("remove container %q for reconcile: %w", container, err)
+	}
+	if res.ExitCode != 0 {
+		return fmt.Errorf("remove container %q for reconcile: podman exit %d: %s", container, res.ExitCode, commandOutput(res))
+	}
+	creator := &isolated.Creator{
+		Env:         snapEnv,
+		Podman:      podman,
+		BaseEnv:     env,
+		Runner:      isolatedRunnerAdapter{r: runner},
+		UID:         b.effectiveUID(),
+		GID:         b.effectiveGID(),
+		HostRoot:    b.HostRoot,
+		RuntimeBase: b.RuntimeBase,
+		Timeout:     b.CreateTimeout,
+		Logger:      b.logger().Printf,
+	}
+	if err := creator.CreateWithEffectiveProfile(ctx, isolated.CreateOptions{
+		Container:  container,
+		Image:      image,
+		SessionEnv: env,
+	}, snapshot.Profile, plan.Sandbox); err != nil {
+		return fmt.Errorf("recreate container %q: %w", container, err)
+	}
+	b.logger().Printf("recreated %s-profile container %q to apply share/config changes (private home preserved; container rootfs and installed packages reset)", snapshot.Profile, container)
+	return nil
 }
 
 func commandOutput(res RunResult) string {

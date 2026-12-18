@@ -4,6 +4,7 @@ package wrapper
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -24,35 +25,46 @@ const (
 	DefaultCreateName = "my-distrobox"
 )
 
-// ExtractProfile removes --profile isolated|classic from create args and
-// returns the explicit profile (empty when not supplied).
+// ExtractProfile removes --profile default|strict|classic (and the legacy
+// "isolated" alias for strict) from create args and returns the canonical
+// explicit profile (empty when not supplied).
 func ExtractProfile(args []string) (string, []string, error) {
 	explicit := ""
 	remaining := make([]string, 0, len(args))
+	parseValue := func(value string) (string, error) {
+		switch value {
+		case profile.ProfileDefault, profile.ProfileStrict, profile.ProfileClassic:
+			return value, nil
+		case profile.ProfileIsolated:
+			return profile.ProfileStrict, nil
+		default:
+			return "", fmt.Errorf("invalid --profile %q (want default, strict or classic)", value)
+		}
+	}
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--profile" {
 			if i+1 >= len(args) {
-				return "", nil, errors.New("--profile requires a value (isolated or classic)")
+				return "", nil, errors.New("--profile requires a value (default, strict or classic)")
 			}
-			value := args[i+1]
+			value, err := parseValue(args[i+1])
+			if err != nil {
+				return "", nil, err
+			}
 			if explicit != "" {
 				return "", nil, errors.New("--profile specified more than once")
-			}
-			if value != profile.ProfileIsolated && value != profile.ProfileClassic {
-				return "", nil, fmt.Errorf("invalid --profile %q (want isolated or classic)", value)
 			}
 			explicit = value
 			i++
 			continue
 		}
 		if strings.HasPrefix(arg, "--profile=") {
-			value := strings.TrimPrefix(arg, "--profile=")
+			value, err := parseValue(strings.TrimPrefix(arg, "--profile="))
+			if err != nil {
+				return "", nil, err
+			}
 			if explicit != "" {
 				return "", nil, errors.New("--profile specified more than once")
-			}
-			if value != profile.ProfileIsolated && value != profile.ProfileClassic {
-				return "", nil, fmt.Errorf("invalid --profile %q (want isolated or classic)", value)
 			}
 			explicit = value
 			continue
@@ -65,14 +77,15 @@ func ExtractProfile(args []string) (string, []string, error) {
 // IsolatedCreateRequest is the parsed subset of distrobox create supported
 // by the isolated profile.
 type IsolatedCreateRequest struct {
-	Name  string
-	Image string
-	Yes   bool
-	Pull  bool
+	Name    string
+	Image   string
+	Yes     bool
+	Pull    bool
+	Profile string // effective non-classic profile: default or strict
 }
 
 func unsupportedFlag(arg string) error {
-	return fmt.Errorf("distrobox create flag %q is not supported with the isolated profile; use --profile classic for full upstream Distrobox options", arg)
+	return fmt.Errorf("distrobox create flag %q is not supported with the default/strict profiles; use --profile classic for full upstream Distrobox options", arg)
 }
 
 func splitFlagValue(args []string, i int, flag string) (string, int, error) {
@@ -150,17 +163,18 @@ func PlanCreate(args []string, cfg profile.Profile) (CreatePlan, error) {
 	if err != nil {
 		return CreatePlan{}, err
 	}
-	kind := cfg.DefaultProfile
+	kind := profile.NormalizeProfileName(cfg.DefaultProfile)
 	if explicit != "" {
 		kind = explicit
 	}
 	switch kind {
-	case profile.ProfileIsolated:
+	case profile.ProfileDefault, profile.ProfileStrict:
 		req, err := ParseIsolatedCreateArgs(remaining)
 		if err != nil {
 			return CreatePlan{}, err
 		}
-		return CreatePlan{Profile: profile.ProfileIsolated, Isolated: &req}, nil
+		req.Profile = kind
+		return CreatePlan{Profile: kind, Isolated: &req}, nil
 	case profile.ProfileClassic:
 		classic, err := ClassicCreateArgs(remaining)
 		if err != nil {
@@ -231,7 +245,18 @@ func RunIsolatedCreate(ctx context.Context, env snapenv.Env, baseEnv []string, r
 	}
 	canonical, err := cfg.Canonicalize(env.RealHome)
 	if err != nil {
-		return fmt.Errorf("resolve isolated profile: %w", err)
+		return fmt.Errorf("resolve sandbox profile: %w", err)
+	}
+	kind := profile.NormalizeProfileName(req.Profile)
+	if kind == "" {
+		kind = profile.NormalizeProfileName(cfg.DefaultProfile)
+	}
+	if !profile.IsSandboxProfile(kind) {
+		kind = profile.ProfileDefault
+	}
+	sandbox, err := canonical.SandboxFor(kind)
+	if err != nil {
+		return err
 	}
 	creator := &isolated.Creator{
 		Env:     env,
@@ -241,14 +266,14 @@ func RunIsolatedCreate(ctx context.Context, env snapenv.Env, baseEnv []string, r
 		UID:     os.Getuid(),
 		GID:     os.Getgid(),
 	}
-	if err := creator.CreateWithProfile(ctx, isolated.CreateOptions{
+	if err := creator.CreateWithEffectiveProfile(ctx, isolated.CreateOptions{
 		Container:  req.Name,
 		Image:      req.Image,
 		SessionEnv: baseEnv,
-	}, canonical.Isolated); err != nil {
+	}, kind, sandbox); err != nil {
 		return err
 	}
-	fmt.Printf("Distrobox '%s' successfully created (isolated profile).\nTo enter, run:\n\ndistrobox enter %s\n\n", req.Name, req.Name)
+	fmt.Printf("Distrobox '%s' successfully created (%s profile).\nTo enter, run:\n\ndistrobox enter %s\n\n", req.Name, kind, req.Name)
 	return nil
 }
 
@@ -358,8 +383,8 @@ func WaitForDBusProxy(ctx context.Context, env snapenv.Env, container, runtimeBa
 		// upstream/toolboxd diagnostics rather than blocking CLI enter.
 		return nil
 	}
-	if snap.Profile != profile.ProfileIsolated || snap.Isolated == nil ||
-		snap.Isolated.DBus.Mode != profile.DBusModeProxy {
+	if !profile.IsSandboxProfile(snap.Profile) || snap.Sandbox == nil ||
+		snap.Sandbox.DBus.Mode != profile.DBusModeProxy {
 		return nil
 	}
 	if runtimeBase == "" {
@@ -370,4 +395,111 @@ func WaitForDBusProxy(ctx context.Context, env snapenv.Env, container, runtimeBa
 		return err
 	}
 	return WaitForProxySocket(ctx, socketPath, timeout, 50*time.Millisecond)
+}
+
+type inspectContainerJSON struct {
+	Config struct {
+		Labels map[string]string `json:"Labels"`
+	} `json:"Config"`
+	Labels map[string]string `json:"Labels"`
+}
+
+// ReconcileForEnter applies share/config changes to an existing schema v2
+// default/strict container before a CLI `distrobox enter`. Because Podman
+// cannot change container mounts or --shm-size in place, changed
+// configurations recreate the container from the same image while preserving
+// the private home directory. Legacy v1 snapshots, unlabeled/classic
+// containers, legacy isolated-labeled containers, and containers whose
+// configuration hash is unchanged are never recreated.
+func ReconcileForEnter(ctx context.Context, env snapenv.Env, baseEnv []string, container string, runner isolated.Runner) error {
+	if err := protocol.ValidateContainerName(container); err != nil {
+		return nil
+	}
+	if runner == nil {
+		runner = isolated.ExecRunner{}
+	}
+	snapPath, err := env.ContainerProfilePath(container)
+	if err != nil {
+		return nil
+	}
+	snapshot, err := profile.LoadSnapshot(snapPath, container, env.RealHome)
+	if err != nil {
+		return nil
+	}
+	if snapshot.Legacy || snapshot.ConfigHash == "" {
+		return nil
+	}
+	if snapshot.Profile != profile.ProfileDefault && snapshot.Profile != profile.ProfileStrict {
+		return nil
+	}
+	podman := env.PodmanWrapperPath()
+	podmanEnv := snapenv.BuildIsolatedPodmanEnv(baseEnv, env)
+	res, err := runner.Run(ctx, []string{
+		podman, "inspect", "--type", "container", "--format", "json", container,
+	}, podmanEnv)
+	if err != nil || res.ExitCode != 0 {
+		return nil
+	}
+	var items []inspectContainerJSON
+	if err := json.Unmarshal([]byte(res.Stdout), &items); err != nil || len(items) == 0 {
+		return nil
+	}
+	labels := items[0].Config.Labels
+	if labels == nil {
+		labels = items[0].Labels
+	}
+	labelKind := labels[snapenv.LabelProfile]
+	if labelKind != snapshot.Profile {
+		return nil
+	}
+	cfg, err := profile.Load(env.ProfileConfigPath(), env.RealHome)
+	if err != nil {
+		return fmt.Errorf("load toolbox profile config: %w", err)
+	}
+	desired, err := cfg.SandboxFor(snapshot.Profile)
+	if err != nil {
+		return err
+	}
+	plan, err := isolated.PlanReconcile(snapshot, snapshot.Profile, desired, env.RealHome)
+	if err != nil {
+		return fmt.Errorf("plan reconcile container %q: %w", container, err)
+	}
+	if plan.Action != isolated.ReconcileRecreate {
+		return nil
+	}
+	image := snapshot.Image
+	if image == "" {
+		return fmt.Errorf("container %q has no recorded image for reconcile", container)
+	}
+	res, err = runner.Run(ctx, []string{podman, "image", "exists", image}, podmanEnv)
+	if err != nil {
+		return fmt.Errorf("check toolbox image %q: %w", image, err)
+	}
+	if res.ExitCode != 0 {
+		return fmt.Errorf("offline toolbox image %q is not present in local storage; cannot recreate container %q", image, container)
+	}
+	res, err = runner.Run(ctx, []string{podman, "rm", "-f", container}, podmanEnv)
+	if err != nil {
+		return fmt.Errorf("remove container %q for reconcile: %w", container, err)
+	}
+	if res.ExitCode != 0 {
+		return fmt.Errorf("remove container %q for reconcile: podman exit %d", container, res.ExitCode)
+	}
+	creator := &isolated.Creator{
+		Env:     env,
+		Podman:  podman,
+		BaseEnv: baseEnv,
+		Runner:  runner,
+		UID:     os.Getuid(),
+		GID:     os.Getgid(),
+	}
+	if err := creator.CreateWithEffectiveProfile(ctx, isolated.CreateOptions{
+		Container:  container,
+		Image:      image,
+		SessionEnv: baseEnv,
+	}, snapshot.Profile, plan.Sandbox); err != nil {
+		return fmt.Errorf("recreate container %q: %w", container, err)
+	}
+	fmt.Fprintf(os.Stderr, "distrobox: recreated %s-profile container %q to apply share/config changes (private home preserved; container rootfs and installed packages reset)\n", snapshot.Profile, container)
+	return nil
 }

@@ -320,8 +320,11 @@ func TestBuildCreateArgsGolden(t *testing.T) {
 		App:        "toolboxd",
 	}
 	p := profile.DefaultIsolated()
-	p.Home.Shares = []profile.VolumeMount{{Source: "/home/alice/work", Target: "/work", ReadOnly: true}}
-	p.ExtraVolumes = []profile.VolumeMount{{Source: "/home/alice/data", Target: "/data"}}
+	p.Home.Shares = []profile.Share{
+		{Source: "/home/alice/Documents", Mode: profile.ShareModeRO},
+		{Source: "/home/alice/Photos/Trips", Mode: profile.ShareModeRW},
+		{Source: "/home/alice/Photos", Mode: profile.ShareModeRW},
+	}
 	spec := CreateSpec{
 		Env:       env,
 		Container: "ubuntu",
@@ -329,12 +332,18 @@ func TestBuildCreateArgsGolden(t *testing.T) {
 		User: User{
 			Name: "alice", UID: 1000, GID: 1000, Home: "/home/alice", ShellName: "bash",
 		},
+		ProfileKind:    profile.ProfileDefault,
 		Profile:        p,
 		HostHome:       "/home/alice",
 		IsolatedHome:   "/home/alice/snap/distrobox/common/homes/ubuntu-deadbeef",
 		RuntimeHostDir: "/home/alice/snap/distrobox/common/runtime/ubuntu-deadbeef",
 		DBusProxyDir:   "/run/user/1000/snap.distrobox/dbus-proxy/ubuntu",
-		DistroboxInit:  "/home/alice/snap/distrobox/common/distrobox-scripts/distrobox-init",
+		Shares: []profile.ResolvedShare{
+			{Source: "/home/alice/Photos/Trips", Target: "/home/alice/Photos/Trips", Mode: profile.ShareModeRW, Exists: true},
+			{Source: "/home/alice/Documents", Target: "/home/alice/Documents", Mode: profile.ShareModeRO, ReadOnly: true, Exists: true},
+			{Source: "/home/alice/Photos", Target: "/home/alice/Photos", Mode: profile.ShareModeRW, Exists: true},
+		},
+		DistroboxInit: "/home/alice/snap/distrobox/common/distrobox-scripts/distrobox-init",
 		Features: Features{
 			Mounts: []Mount{
 				{Source: "/run/user/1000/pipewire-0", Target: "/run/user/1000/pipewire-0"},
@@ -352,8 +361,8 @@ func TestBuildCreateArgsGolden(t *testing.T) {
 		"create",
 		"--hostname", "ubuntu",
 		"--name", "ubuntu",
-		"--label", "distrobox.snap.profile=isolated",
-		"--label", "distrobox.snap.profile.schema=1",
+		"--label", "distrobox.snap.profile=default",
+		"--label", "distrobox.snap.profile.schema=2",
 		"--label", "distrobox.unshare_groups=0",
 		"--label", "distrobox.version=2",
 		"--label", "manager=distrobox",
@@ -361,6 +370,7 @@ func TestBuildCreateArgsGolden(t *testing.T) {
 		"--user", "root:root",
 		"--cap-add", "SYS_ADMIN",
 		"--network", "pasta",
+		"--shm-size", "512m",
 		"--ipc", "private",
 		"--pid", "private",
 		"--userns", "keep-id:size=65536",
@@ -385,8 +395,9 @@ func TestBuildCreateArgsGolden(t *testing.T) {
 		"--volume", "/run/user/1000/pipewire-0:/run/user/1000/pipewire-0:rprivate",
 		"--volume", "/run/user/1000/pulse/native:/run/user/1000/pulse/native:rprivate",
 		"--volume", "/run/user/1000/snap.session/wayland-0:/run/user/1000/wayland-0:rprivate",
-		"--volume", "/home/alice/work:/work:ro,rprivate",
-		"--volume", "/home/alice/data:/data:rprivate",
+		"--volume", "/home/alice/Documents:/home/alice/Documents:ro,rprivate",
+		"--volume", "/home/alice/Photos:/home/alice/Photos:rprivate",
+		"--volume", "/home/alice/Photos/Trips:/home/alice/Photos/Trips:rprivate",
 		"--device", "/dev/dri/renderD128",
 		"--entrypoint", "/usr/bin/entrypoint",
 		"localhost/ubuntu-toolbox:26.04",
@@ -421,7 +432,7 @@ func TestBuildCreateArgsGolden(t *testing.T) {
 		"HOME=/home/alice", "SHELL=bash", "container=podman", "CONTAINER_ID=ubuntu",
 		"DEBIAN_FRONTEND=noninteractive", "APT_LISTCHANGES_FRONTEND=none",
 		"TERMINFO_DIRS=/usr/share/terminfo", "manager=distrobox", "distrobox.version=2",
-		"distrobox.unshare_groups=0", "distrobox.snap.profile=isolated",
+		"distrobox.unshare_groups=0", "distrobox.snap.profile=default",
 	} {
 		if !strings.Contains(joined, required) {
 			t.Errorf("create args missing %q", required)
@@ -433,16 +444,18 @@ func TestBuildCreateArgsOptInModes(t *testing.T) {
 	env := snapenv.Env{SnapRoot: "/snap/distrobox/x1", UserCommon: "/home/alice/snap/distrobox/common", RealHome: "/home/alice", App: "distrobox"}
 	p := profile.DefaultIsolated()
 	p.Network = profile.NetworkHost
-	p.Home.Mode = profile.HomeModeHost
 	p.Devices.GPU = false
+	p.ShmSize = "1g"
 	spec := CreateSpec{
 		Env: env, Container: "box", Image: "img:1",
 		User:           User{Name: "alice", UID: 1000, GID: 1000, Home: "/home/alice", ShellName: "bash"},
+		ProfileKind:    profile.ProfileStrict,
 		Profile:        p,
 		HostHome:       "/home/alice",
 		IsolatedHome:   "/home/alice/snap/distrobox/common/homes/unused",
 		RuntimeHostDir: "/home/alice/snap/distrobox/common/runtime/box",
 		DBusProxyDir:   "/run/user/1000/snap.distrobox/dbus-proxy/box",
+		Shares:         []profile.ResolvedShare{},
 	}
 	got, err := BuildCreateArgs(spec)
 	if err != nil {
@@ -452,11 +465,16 @@ func TestBuildCreateArgsOptInModes(t *testing.T) {
 	if !strings.Contains(joined, "--network host") {
 		t.Fatalf("host network opt-in missing: %v", got)
 	}
-	if !strings.Contains(joined, "--volume /home/alice:/home/alice:rprivate") {
-		t.Fatalf("host home opt-in missing: %v", got)
+	if !strings.Contains(joined, "--shm-size 1g") {
+		t.Fatalf("shm size missing: %v", got)
 	}
-	if strings.Contains(joined, "/homes/") {
-		t.Fatalf("host home mode referenced isolated home: %v", got)
+	if strings.Contains(joined, "/home/alice:/home/alice") {
+		t.Fatalf("strict mode mounted host home: %v", got)
+	}
+	// Host home mode is rejected for non-classic profiles.
+	spec.Profile.Home.Mode = profile.HomeModeHost
+	if _, err := BuildCreateArgs(spec); err == nil {
+		t.Fatal("BuildCreateArgs accepted host home mode")
 	}
 }
 
@@ -511,7 +529,7 @@ func TestCreatorCreateWithProfileWritesHomeRuntimeAndSnapshot(t *testing.T) {
 		t.Fatalf("create argv = %v", call.argv)
 	}
 	joined := strings.Join(call.argv, " ")
-	if !strings.Contains(joined, "--label distrobox.snap.profile=isolated") || !strings.Contains(joined, "--device /dev/dri/renderD128") {
+	if !strings.Contains(joined, "--label distrobox.snap.profile=strict") || !strings.Contains(joined, "--label distrobox.snap.profile.schema=2") || !strings.Contains(joined, "--device /dev/dri/renderD128") {
 		t.Fatalf("create argv missing isolated labels/device: %v", call.argv)
 	}
 	if strings.Contains(joined, "--privileged") || strings.Contains(joined, "/run/host") {
@@ -545,7 +563,7 @@ func TestCreatorCreateWithProfileWritesHomeRuntimeAndSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if snap.Profile != profile.ProfileIsolated || snap.Runtime.User != "alice" || snap.Runtime.UID != 1000 || snap.Runtime.UserHome != "/home/alice" {
+	if snap.Version != 2 || snap.Profile != profile.ProfileStrict || snap.Sandbox == nil || snap.ConfigHash == "" || snap.Runtime.User != "alice" || snap.Runtime.UID != 1000 || snap.Runtime.UserHome != "/home/alice" {
 		t.Fatalf("snapshot = %+v", snap)
 	}
 }
@@ -704,11 +722,11 @@ func TestContainerWorkDirSharesAndHome(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := profile.DefaultIsolated()
-	p.Home.Shares = []profile.VolumeMount{{Source: shareSrc, Target: "/work", ReadOnly: true}}
+	p.Home.Shares = []profile.Share{{Source: "work", Mode: profile.ShareModeRO}}
 	rt := profile.Runtime{UID: 1000, User: "alice", UserHome: "/home/alice"}
 	snap := profile.NewIsolatedSnapshot("ubuntu", "img:1", p, rt)
 	got, err := ContainerWorkDir(filepath.Join(shareSrc, "sub"), snap, env, "ubuntu")
-	if err != nil || got != "/work/sub" {
+	if err != nil || got != "/home/alice/work/sub" {
 		t.Fatalf("shared workdir = %q, %v", got, err)
 	}
 	got, err = ContainerWorkDir(env.RealHome, snap, env, "ubuntu")
@@ -718,12 +736,6 @@ func TestContainerWorkDirSharesAndHome(t *testing.T) {
 	got, err = ContainerWorkDir(filepath.Join(env.RealHome, "unmapped"), snap, env, "ubuntu")
 	if err != nil || got != "/home/alice" {
 		t.Fatalf("unmapped private home workdir = %q, %v", got, err)
-	}
-	p.Home.Mode = profile.HomeModeHost
-	snap = profile.NewIsolatedSnapshot("ubuntu", "img:1", p, rt)
-	got, err = ContainerWorkDir(filepath.Join(env.RealHome, "unmapped"), snap, env, "ubuntu")
-	if err != nil || got != "/home/alice/unmapped" {
-		t.Fatalf("host home workdir = %q, %v", got, err)
 	}
 }
 
@@ -938,8 +950,8 @@ func TestCreatorCreatesDBusProxyDirAndMount(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if snap.Isolated == nil || snap.Isolated.DBus.Mode != profile.DBusModeProxy || len(snap.Isolated.DBus.Allow) == 0 {
-		t.Fatalf("snapshot dbus profile = %+v", snap.Isolated.DBus)
+	if snap.Sandbox == nil || snap.Sandbox.DBus.Mode != profile.DBusModeProxy || len(snap.Sandbox.DBus.Allow) == 0 {
+		t.Fatalf("snapshot dbus profile = %+v", snap.Sandbox.DBus)
 	}
 }
 
@@ -972,9 +984,9 @@ func TestPrepareExecDBusModeProxyAndNone(t *testing.T) {
 
 	// mode none: no D-Bus env at all, host DBUS_SESSION_BUS_ADDRESS never passed.
 	snapNone := snap
-	pNone := *snap.Isolated
+	pNone := *snap.Sandbox
 	pNone.DBus.Mode = profile.DBusModeNone
-	snapNone.Isolated = &pNone
+	snapNone.Sandbox = &pNone
 	specNone, err := PrepareExec(ExecOptions{
 		Env: env, Container: "ubuntu", Snapshot: snapNone, SessionEnv: session,
 		WorkDirHost: env.RealHome, Podman: "/bin/podman",

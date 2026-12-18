@@ -35,8 +35,8 @@ func validLocaleValue(v string) bool {
 // container: the container home for the private home (or unmapped paths) and
 // the corresponding shared target for a validated share/extra volume.
 func ContainerWorkDir(hostDir string, snap profile.Snapshot, e snapenv.Env, container string) (string, error) {
-	if snap.Profile != profile.ProfileIsolated || snap.Isolated == nil || snap.Runtime == nil {
-		return "", errors.New("not an isolated profile snapshot")
+	if !profile.IsSandboxProfile(snap.Profile) || snap.Sandbox == nil || snap.Runtime == nil {
+		return "", errors.New("not a sandbox profile snapshot")
 	}
 	home := snap.Runtime.UserHome
 	if home == "" {
@@ -55,15 +55,18 @@ func ContainerWorkDir(hostDir string, snap profile.Snapshot, e snapenv.Env, cont
 		if rel == "." {
 			return home, nil
 		}
-		if snap.Isolated.Home.Mode == profile.HomeModeHost {
+		if snap.Sandbox.Home.Mode == profile.HomeModeHost {
 			return filepath.Join(home, rel), nil
 		}
 		// Private home: unmapped host paths never leak into the container.
 	}
-	volumes := append(append([]profile.VolumeMount(nil), snap.Isolated.Home.Shares...), snap.Isolated.ExtraVolumes...)
+	resolvedShares, err := profile.ResolveShares(e.RealHome, snap.Sandbox.Home.Shares)
+	if err != nil {
+		return "", err
+	}
 	bestTarget := ""
 	bestLen := -1
-	for _, v := range volumes {
+	for _, v := range resolvedShares {
 		src := filepath.Clean(v.Source)
 		r, err := filepath.Rel(src, hostDir)
 		if err != nil || r == ".." || strings.HasPrefix(r, ".."+string(filepath.Separator)) || filepath.IsAbs(r) {
@@ -89,8 +92,8 @@ func ContainerWorkDir(hostDir string, snap profile.Snapshot, e snapenv.Env, cont
 // paths created by the profile; host secrets, D-Bus, SSH agent, systemd
 // manager variables and arbitrary host env are never copied.
 func BuildExecEnv(snap profile.Snapshot, sessionEnv []string, xauthAvailable bool) ([]string, error) {
-	if snap.Profile != profile.ProfileIsolated || snap.Isolated == nil || snap.Runtime == nil {
-		return nil, errors.New("exec environment requires an isolated profile snapshot")
+	if !profile.IsSandboxProfile(snap.Profile) || snap.Sandbox == nil || snap.Runtime == nil {
+		return nil, errors.New("exec environment requires a sandbox profile snapshot")
 	}
 	rt := snap.Runtime
 	uid := rt.UID
@@ -134,13 +137,13 @@ func BuildExecEnv(snap profile.Snapshot, sessionEnv []string, xauthAvailable boo
 			out[k] = v
 		}
 	}
-	if snap.Isolated.Display.Wayland && rt.WaylandDisplay != "" {
+	if snap.Sandbox.Display.Wayland && rt.WaylandDisplay != "" {
 		if !waylandRe.MatchString(rt.WaylandDisplay) || strings.Contains(rt.WaylandDisplay, "/") || strings.Contains(rt.WaylandDisplay, "..") {
 			return nil, fmt.Errorf("invalid snapshot wayland display %q", rt.WaylandDisplay)
 		}
 		out["WAYLAND_DISPLAY"] = fmt.Sprintf("/run/user/%d/%s", uid, rt.WaylandDisplay)
 	}
-	if snap.Isolated.Display.X11 && rt.X11Display != "" {
+	if snap.Sandbox.Display.X11 && rt.X11Display != "" {
 		hostDisplay := input["DISPLAY"]
 		useX11 := false
 		if hostDisplay == "" {
@@ -155,13 +158,13 @@ func BuildExecEnv(snap profile.Snapshot, sessionEnv []string, xauthAvailable boo
 			}
 		}
 	}
-	if snap.Isolated.Audio.PipeWire && rt.PipeWire {
+	if snap.Sandbox.Audio.PipeWire && rt.PipeWire {
 		out["PIPEWIRE_RUNTIME_DIR"] = fmt.Sprintf("/run/user/%d", uid)
 	}
-	if snap.Isolated.Audio.Pulse && rt.Pulse {
+	if snap.Sandbox.Audio.Pulse && rt.Pulse {
 		out["PULSE_SERVER"] = fmt.Sprintf("unix:/run/user/%d/pulse/native", uid)
 	}
-	if snap.Isolated.DBus.Mode == profile.DBusModeProxy {
+	if snap.Sandbox.DBus.Mode == profile.DBusModeProxy {
 		out["DBUS_SESSION_BUS_ADDRESS"] = snapenv.DBusContainerBusAddress(uid)
 	}
 	keys := make([]string, 0, len(out))
@@ -210,8 +213,8 @@ func PrepareExec(opts ExecOptions) (ExecSpec, error) {
 	if err := snap.Validate(opts.Container, opts.Env.RealHome); err != nil {
 		return ExecSpec{}, err
 	}
-	if snap.Profile != profile.ProfileIsolated || snap.Isolated == nil || snap.Runtime == nil {
-		return ExecSpec{}, errors.New("direct exec requires an isolated profile snapshot")
+	if !profile.IsSandboxProfile(snap.Profile) || snap.Sandbox == nil || snap.Runtime == nil {
+		return ExecSpec{}, errors.New("direct exec requires a sandbox profile snapshot")
 	}
 	sessionEnv := opts.SessionEnv
 	if len(sessionEnv) == 0 {
@@ -235,7 +238,7 @@ func PrepareExec(opts ExecOptions) (ExecSpec, error) {
 	xauthAvailable := false
 	// Refresh the private xauth copy only when X11 is enabled, bound, and the
 	// session display matches the bound socket.
-	if snap.Isolated.Display.X11 && snap.Runtime.X11Display != "" {
+	if snap.Sandbox.Display.X11 && snap.Runtime.X11Display != "" {
 		input := EnvMap(sessionEnv)
 		hostDisplay := input["DISPLAY"]
 		match := hostDisplay == ""

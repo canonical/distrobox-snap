@@ -124,13 +124,15 @@ type CreateSpec struct {
 	Container      string
 	Image          string
 	User           User
+	ProfileKind    string // effective non-classic profile: default or strict
 	Profile        profile.IsolatedProfile
-	HostHome       string // host real home (used only for home mode host)
-	IsolatedHome   string // private host home (used only for home mode isolated)
+	HostHome       string // host real home (legacy metadata; non-classic always uses isolated home)
+	IsolatedHome   string // private host home (mounted at /home/<user>)
 	RuntimeHostDir string
 	DBusProxyDir   string // host proxy dir bound at /run/user/<uid>/toolbox-dbus (proxy mode)
 	Features       Features
-	DistroboxInit  string // defaults to $SNAP_USER_COMMON/distrobox-scripts/distrobox-init
+	Shares         []profile.ResolvedShare // active directory shares; nil resolves Profile.Home.Shares
+	DistroboxInit  string                  // defaults to $SNAP_USER_COMMON/distrobox-scripts/distrobox-init
 }
 
 func validateImage(image string) error {
@@ -172,17 +174,31 @@ func BuildCreateArgs(spec CreateSpec) ([]string, error) {
 	if !filepath.IsAbs(spec.DistroboxInit) {
 		return nil, fmt.Errorf("isolated create: invalid distrobox-init path %q", spec.DistroboxInit)
 	}
-	var homeSource string
-	switch spec.Profile.Home.Mode {
-	case profile.HomeModeIsolated:
-		homeSource = spec.IsolatedHome
-	case profile.HomeModeHost:
-		homeSource = spec.HostHome
-	default:
+	kind := profile.NormalizeProfileName(spec.ProfileKind)
+	if kind == "" {
+		kind = profile.ProfileStrict
+	}
+	if kind != profile.ProfileDefault && kind != profile.ProfileStrict {
+		return nil, fmt.Errorf("isolated create: invalid profile %q", spec.ProfileKind)
+	}
+	if spec.Profile.Home.Mode != profile.HomeModeIsolated {
+		if spec.Profile.Home.Mode == profile.HomeModeHost {
+			return nil, errors.New("isolated create: home mode host is not allowed in non-classic profiles")
+		}
 		return nil, fmt.Errorf("isolated create: invalid home mode %q", spec.Profile.Home.Mode)
 	}
+	homeSource := spec.IsolatedHome
 	if homeSource == "" || !filepath.IsAbs(homeSource) || strings.ContainsAny(homeSource, "\x00\r\n") {
 		return nil, fmt.Errorf("isolated create: invalid home source %q", homeSource)
+	}
+	if spec.Profile.ShmSize == "" {
+		spec.Profile.ShmSize = profile.DefaultShmSize
+	}
+	if err := profile.ValidateShmSize(spec.Profile.ShmSize); err != nil {
+		return nil, fmt.Errorf("isolated create: %w", err)
+	}
+	if spec.Profile.SSHAgent.Enabled {
+		return nil, errors.New("isolated create: ssh_agent.enabled is not implemented yet")
 	}
 
 	dbusMode := spec.Profile.DBus.Mode
@@ -199,7 +215,7 @@ func BuildCreateArgs(spec CreateSpec) ([]string, error) {
 		return nil, fmt.Errorf("isolated create: invalid dbus mode %q", dbusMode)
 	}
 
-	labelArgs, err := snapenv.LabelArgsForProfile(profile.ProfileIsolated)
+	labelArgs, err := snapenv.LabelArgsForProfile(kind)
 	if err != nil {
 		return nil, err
 	}
@@ -214,6 +230,7 @@ func BuildCreateArgs(spec CreateSpec) ([]string, error) {
 		"--user", "root:root",
 		"--cap-add", "SYS_ADMIN",
 		"--network", spec.Profile.Network,
+		"--shm-size", spec.Profile.ShmSize,
 		"--ipc", "private",
 		"--pid", "private",
 		"--userns", "keep-id:size=65536",
@@ -249,12 +266,53 @@ func BuildCreateArgs(spec CreateSpec) ([]string, error) {
 		}
 		args = append(args, "--volume", volumeArg(m.Source, m.Target, m.ReadOnly))
 	}
-	for _, v := range append(append([]profile.VolumeMount(nil), spec.Profile.Home.Shares...), spec.Profile.ExtraVolumes...) {
-		if v.Source == "" || v.Target == "" || !filepath.IsAbs(v.Source) || !filepath.IsAbs(v.Target) ||
-			strings.ContainsAny(v.Source+v.Target, "\x00\r\n") {
-			return nil, fmt.Errorf("isolated create: invalid volume %+v", v)
+	shares := spec.Shares
+	if shares == nil {
+		realHome := spec.Env.RealHome
+		if realHome == "" {
+			realHome = spec.HostHome
 		}
-		args = append(args, "--volume", volumeArg(v.Source, v.Target, v.ReadOnly))
+		resolved, err := profile.ResolveShares(realHome, spec.Profile.Home.Shares)
+		if err != nil {
+			return nil, fmt.Errorf("isolated create: resolve shares: %w", err)
+		}
+		shares = make([]profile.ResolvedShare, 0, len(resolved))
+		for _, r := range resolved {
+			if r.Exists {
+				shares = append(shares, r)
+			}
+		}
+	}
+	shares = append([]profile.ResolvedShare(nil), shares...)
+	sort.SliceStable(shares, func(i, j int) bool {
+		di, dj := resolvedTargetDepth(shares[i].Target), resolvedTargetDepth(shares[j].Target)
+		if di != dj {
+			return di < dj
+		}
+		if shares[i].Target != shares[j].Target {
+			return shares[i].Target < shares[j].Target
+		}
+		return shares[i].Source < shares[j].Source
+	})
+	seenShareTargets := map[string]bool{}
+	seenShareSources := map[string]bool{}
+	for _, s := range shares {
+		if s.Source == "" || s.Target == "" || !filepath.IsAbs(s.Source) || !filepath.IsAbs(s.Target) ||
+			strings.ContainsAny(s.Source+s.Target, "\x00\r\n") {
+			return nil, fmt.Errorf("isolated create: invalid share %+v", s)
+		}
+		if s.Mode != "" && s.Mode != profile.ShareModeRO && s.Mode != profile.ShareModeRW {
+			return nil, fmt.Errorf("isolated create: invalid share mode %q", s.Mode)
+		}
+		if seenShareTargets[s.Target] {
+			return nil, fmt.Errorf("isolated create: duplicate share target %q", s.Target)
+		}
+		if seenShareSources[s.Source] {
+			return nil, fmt.Errorf("isolated create: duplicate share source %q", s.Source)
+		}
+		seenShareTargets[s.Target] = true
+		seenShareSources[s.Source] = true
+		args = append(args, "--volume", volumeArg(s.Source, s.Target, s.ReadOnly))
 	}
 	for _, dev := range spec.Features.Devices {
 		if !strings.HasPrefix(dev, "/dev/") || strings.ContainsAny(dev, "\x00\r\n") {
@@ -317,6 +375,54 @@ type CreateOptions struct {
 	Container  string
 	Image      string
 	SessionEnv []string
+	Profile    string // effective non-classic profile: default or strict
+}
+
+func resolvedTargetDepth(target string) int {
+	clean := filepath.Clean(target)
+	if clean == "/" || clean == "." {
+		return 0
+	}
+	return len(strings.Split(strings.TrimPrefix(clean, "/"), "/"))
+}
+
+// ensurePrivateSubdir creates rel (component by component) under the
+// container-private home without ever following a symlink. It never writes
+// to the host home.
+func ensurePrivateSubdir(root, rel string) error {
+	if root == "" || !filepath.IsAbs(root) {
+		return fmt.Errorf("invalid private home %q", root)
+	}
+	if err := ensurePrivateDir(root); err != nil {
+		return err
+	}
+	if rel == "" || filepath.IsAbs(rel) {
+		return fmt.Errorf("invalid private share mountpoint %q", rel)
+	}
+	cur := root
+	for _, part := range strings.Split(rel, "/") {
+		if part == "" || part == "." || part == ".." {
+			return fmt.Errorf("invalid private share mountpoint %q", rel)
+		}
+		cur = filepath.Join(cur, part)
+		info, err := os.Lstat(cur)
+		if err != nil {
+			if !os.IsNotExist(err) {
+				return err
+			}
+			if err := os.Mkdir(cur, 0o700); err != nil {
+				return err
+			}
+			info, err = os.Lstat(cur)
+			if err != nil {
+				return err
+			}
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return fmt.Errorf("private share mountpoint %s is not a directory", cur)
+		}
+	}
+	return nil
 }
 
 func ensurePlaceholder(path string) error {
@@ -385,14 +491,28 @@ func (c *Creator) Create(ctx context.Context, opts CreateOptions) error {
 	if err != nil {
 		return err
 	}
-	// Create uses the built-in isolated defaults; callers that load the user
-	// profile config use CreateWithProfile.
-	return c.createWithProfile(ctx, opts, user, sessionEnv, profile.DefaultIsolated())
+	// Create uses the built-in default profile defaults; callers that load
+	// the user profile config use CreateWithEffectiveProfile.
+	kind := profile.ProfileDefault
+	if opts.Profile != "" {
+		kind = profile.NormalizeProfileName(opts.Profile)
+	}
+	return c.createWithProfile(ctx, opts, user, sessionEnv, kind, profile.DefaultDefault())
 }
 
-// CreateWithProfile creates a container using an explicit effective isolated
-// profile (already loaded/validated by the caller).
+// CreateWithProfile creates a container using an explicit effective sandbox
+// profile. The legacy helper defaults to strict when opts.Profile is unset.
 func (c *Creator) CreateWithProfile(ctx context.Context, opts CreateOptions, p profile.IsolatedProfile) error {
+	kind := profile.NormalizeProfileName(opts.Profile)
+	if kind == "" {
+		kind = profile.ProfileStrict
+	}
+	return c.CreateWithEffectiveProfile(ctx, opts, kind, p)
+}
+
+// CreateWithEffectiveProfile creates a container using an explicit effective
+// schema v2 sandbox profile (default or strict).
+func (c *Creator) CreateWithEffectiveProfile(ctx context.Context, opts CreateOptions, kind string, p profile.IsolatedProfile) error {
 	if err := c.Env.Validate(); err != nil {
 		return err
 	}
@@ -402,6 +522,10 @@ func (c *Creator) CreateWithProfile(ctx context.Context, opts CreateOptions, p p
 	if err := validateImage(opts.Image); err != nil {
 		return err
 	}
+	kind = profile.NormalizeProfileName(kind)
+	if kind != profile.ProfileDefault && kind != profile.ProfileStrict {
+		return fmt.Errorf("invalid sandbox profile %q (want default or strict)", kind)
+	}
 	sessionEnv := opts.SessionEnv
 	if len(sessionEnv) == 0 {
 		sessionEnv = c.BaseEnv
@@ -410,42 +534,51 @@ func (c *Creator) CreateWithProfile(ctx context.Context, opts CreateOptions, p p
 	if err != nil {
 		return err
 	}
-	return c.createWithProfile(ctx, opts, user, sessionEnv, p)
+	return c.createWithProfile(ctx, opts, user, sessionEnv, kind, p)
 }
 
-func (c *Creator) createWithProfile(ctx context.Context, opts CreateOptions, user User, sessionEnv []string, p profile.IsolatedProfile) error {
-	full := profile.Profile{
-		Version:        profile.Version,
-		DefaultProfile: profile.ProfileIsolated,
-		Isolated:       p,
-		Classic:        profile.ClassicProfile{Preset: profile.ProfileClassic},
+func (c *Creator) createWithProfile(ctx context.Context, opts CreateOptions, user User, sessionEnv []string, kind string, p profile.IsolatedProfile) error {
+	kind = profile.NormalizeProfileName(kind)
+	if kind != profile.ProfileDefault && kind != profile.ProfileStrict {
+		return fmt.Errorf("invalid sandbox profile %q (want default or strict)", kind)
 	}
-	canonical, err := full.Canonicalize(c.Env.RealHome)
+	canonical, err := profile.CanonicalizeSandbox(p, c.Env.RealHome)
 	if err != nil {
-		return fmt.Errorf("isolated profile: %w", err)
+		return fmt.Errorf("sandbox profile: %w", err)
 	}
-	p = canonical.Isolated
+	p = canonical
 	var isolatedHome string
-	if p.Home.Mode == profile.HomeModeIsolated {
-		isolatedHome, err = c.Env.ContainerHomePath(opts.Container)
-		if err != nil {
-			return err
+	if p.Home.Mode != profile.HomeModeIsolated {
+		return errors.New("home mode host is not allowed in non-classic profiles")
+	}
+	isolatedHome, err = c.Env.ContainerHomePath(opts.Container)
+	if err != nil {
+		return err
+	}
+	if err := ensurePrivateDir(isolatedHome); err != nil {
+		return fmt.Errorf("create isolated home %s: %w", isolatedHome, err)
+	}
+	resolvedShares, err := profile.ResolveShares(c.Env.RealHome, p.Home.Shares)
+	if err != nil {
+		return fmt.Errorf("resolve profile shares: %w", err)
+	}
+	activeShares := make([]profile.ResolvedShare, 0, len(resolvedShares))
+	for _, share := range resolvedShares {
+		if strings.HasPrefix(share.Target, user.Home+"/") {
+			rel := strings.TrimPrefix(share.Target, user.Home+"/")
+			if err := ensurePrivateSubdir(isolatedHome, rel); err != nil {
+				return fmt.Errorf("prepare share mountpoint %s: %w", share.Target, err)
+			}
 		}
-		if err := os.MkdirAll(isolatedHome, 0o700); err != nil {
-			return fmt.Errorf("create isolated home %s: %w", isolatedHome, err)
+		if !share.Exists {
+			c.loggerf("skipping missing share source %q for container %q (target %q); keeping empty mountpoint stub", share.Source, opts.Container, share.Target)
+			continue
 		}
-		info, err := os.Lstat(isolatedHome)
-		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("isolated home %s is not a directory", isolatedHome)
-		}
-	} else {
-		info, err := os.Stat(c.Env.RealHome)
-		if err != nil {
-			return fmt.Errorf("host home %s: %w", c.Env.RealHome, err)
-		}
-		if !info.IsDir() {
-			return fmt.Errorf("host home %s is not a directory", c.Env.RealHome)
-		}
+		activeShares = append(activeShares, share)
+	}
+	configHash, err := ComputeConfigHash(c.Env.RealHome, kind, p)
+	if err != nil {
+		return fmt.Errorf("compute container config hash: %w", err)
 	}
 	runtimeHostDir, err := c.Env.ContainerRuntimePath(opts.Container)
 	if err != nil {
@@ -504,12 +637,14 @@ func (c *Creator) createWithProfile(ctx context.Context, opts CreateOptions, use
 		Container:      opts.Container,
 		Image:          opts.Image,
 		User:           user,
+		ProfileKind:    kind,
 		Profile:        p,
 		HostHome:       c.Env.RealHome,
 		IsolatedHome:   isolatedHome,
 		RuntimeHostDir: runtimeHostDir,
 		DBusProxyDir:   dbusProxyDir,
 		Features:       features,
+		Shares:         activeShares,
 	}
 	argv, err := BuildCreateArgs(spec)
 	if err != nil {
@@ -545,11 +680,11 @@ func (c *Creator) createWithProfile(ctx context.Context, opts CreateOptions, use
 		PipeWire:       features.PipeWire,
 		Pulse:          features.Pulse,
 	}
-	snap := profile.NewIsolatedSnapshot(opts.Container, opts.Image, p, runtime)
+	snap := profile.NewSnapshot(opts.Container, opts.Image, kind, p, runtime, configHash)
 	if err := profile.SaveSnapshot(snapshotPath, snap); err != nil {
 		return fmt.Errorf("write profile snapshot %s: %w", snapshotPath, err)
 	}
-	c.loggerf("created isolated container %q from %q", opts.Container, opts.Image)
+	c.loggerf("created %s-profile container %q from %q", kind, opts.Container, opts.Image)
 	return nil
 }
 
@@ -569,11 +704,11 @@ func commandOutput(res RunResult) string {
 	return text
 }
 
-// ContainerLabels returns the labels used for an isolated container. It is a
-// convenience helper for tests and callers that inspect labels without
+// ContainerLabels returns the labels used for a default-profile container.
+// It is a convenience helper for tests and callers that inspect labels without
 // running podman.
 func ContainerLabels() map[string]string {
-	labels, _ := snapenv.LabelsForProfile(profile.ProfileIsolated)
+	labels, _ := snapenv.LabelsForProfile(profile.ProfileDefault)
 	return labels
 }
 

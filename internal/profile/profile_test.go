@@ -7,52 +7,72 @@ import (
 	"testing"
 )
 
-func TestDefaultIsHardenedIsolated(t *testing.T) {
+func TestDefaultSchemaV2(t *testing.T) {
 	p := Default()
-	if p.Version != Version || p.DefaultProfile != ProfileIsolated {
+	if p.Version != 2 || Version != 2 || p.DefaultProfile != ProfileDefault {
 		t.Fatalf("default profile = %+v", p)
 	}
-	if p.Classic.Preset != ProfileClassic {
-		t.Fatalf("classic preset = %q", p.Classic.Preset)
+	if p.Classic.Preset != ProfileClassic || p.Classic.Isolation != IsolationReduced {
+		t.Fatalf("classic metadata = %+v", p.Classic)
 	}
-	ip := p.Isolated
-	if ip.Network != NetworkPasta {
-		t.Errorf("network = %q, want pasta", ip.Network)
+	wantFolders := []string{"Desktop", "Documents", "Downloads", "Music", "Pictures", "Public", "Templates", "Videos"}
+	if len(p.Default.Home.Shares) != len(wantFolders) {
+		t.Fatalf("default shares = %+v", p.Default.Home.Shares)
 	}
-	if ip.Home.Mode != HomeModeIsolated || len(ip.Home.Shares) != 0 {
-		t.Errorf("home = %+v", ip.Home)
+	for i, folder := range wantFolders {
+		s := p.Default.Home.Shares[i]
+		if s.Source != folder || s.Mode != ShareModeRW || s.Target != "" {
+			t.Errorf("default share[%d] = %+v, want %s rw", i, s, folder)
+		}
 	}
-	if !ip.Display.Wayland || ip.Display.X11 {
-		t.Errorf("display = %+v, want wayland only", ip.Display)
+	if len(p.Strict.Home.Shares) != 0 {
+		t.Fatalf("strict default shares = %+v, want zero", p.Strict.Home.Shares)
 	}
-	if !ip.Audio.PipeWire || !ip.Audio.Pulse {
-		t.Errorf("audio = %+v, want pipewire+pulse", ip.Audio)
-	}
-	if !ip.Devices.GPU || ip.Devices.Controllers || ip.Devices.Hidraw || ip.Devices.Input || ip.Devices.USB || ip.Devices.ALSA {
-		t.Errorf("devices = %+v", ip.Devices)
-	}
-	if ip.DBus.Mode != DBusModeProxy {
-		t.Errorf("dbus mode = %q, want proxy", ip.DBus.Mode)
-	}
-	wantTalk := []string{
-		"org.freedesktop.Notifications",
-		"org.gtk.Notifications",
-		"org.freedesktop.ScreenSaver",
-		"org.gnome.ScreenSaver",
-		"org.kde.StatusNotifierWatcher",
-		"org.mpris.MediaPlayer2.*",
-	}
-	if strings.Join(ip.DBus.Allow, ",") != strings.Join(wantTalk, ",") {
-		t.Errorf("dbus talk defaults = %v, want %v", ip.DBus.Allow, wantTalk)
-	}
-	if len(ip.DBus.Own) != 0 {
-		t.Errorf("dbus own defaults = %v, want empty", ip.DBus.Own)
-	}
-	if ip.Privileged {
-		t.Error("isolated profile must not default to privileged")
-	}
-	if len(ip.ExtraVolumes) != 0 {
-		t.Errorf("extra_volumes = %+v", ip.ExtraVolumes)
+	for name, prof := range map[string]SandboxProfile{"default": p.Default, "strict": p.Strict} {
+		if prof.Network != NetworkPasta {
+			t.Errorf("%s network = %q, want pasta", name, prof.Network)
+		}
+		if prof.ShmSize != "512m" || DefaultShmSize != "512m" {
+			t.Errorf("%s shm_size = %q", name, prof.ShmSize)
+		}
+		if prof.SSHAgent.Enabled {
+			t.Errorf("%s ssh_agent must default disabled", name)
+		}
+		if prof.Home.Mode != HomeModeIsolated {
+			t.Errorf("%s home mode = %q, want isolated", name, prof.Home.Mode)
+		}
+		if !prof.Display.Wayland || prof.Display.X11 {
+			t.Errorf("%s display = %+v, want wayland only", name, prof.Display)
+		}
+		if !prof.Audio.PipeWire || !prof.Audio.Pulse {
+			t.Errorf("%s audio = %+v, want pipewire+pulse", name, prof.Audio)
+		}
+		if !prof.Devices.GPU || prof.Devices.Controllers || prof.Devices.Hidraw || prof.Devices.Input || prof.Devices.USB || prof.Devices.ALSA {
+			t.Errorf("%s devices = %+v", name, prof.Devices)
+		}
+		if prof.DBus.Mode != DBusModeProxy {
+			t.Errorf("%s dbus mode = %q, want proxy", name, prof.DBus.Mode)
+		}
+		wantTalk := []string{
+			"org.freedesktop.Notifications",
+			"org.gtk.Notifications",
+			"org.freedesktop.ScreenSaver",
+			"org.gnome.ScreenSaver",
+			"org.kde.StatusNotifierWatcher",
+			"org.mpris.MediaPlayer2.*",
+		}
+		if strings.Join(prof.DBus.Allow, ",") != strings.Join(wantTalk, ",") {
+			t.Errorf("%s dbus talk defaults = %v, want %v", name, prof.DBus.Allow, wantTalk)
+		}
+		if len(prof.DBus.Own) != 0 {
+			t.Errorf("%s dbus own defaults = %v, want empty", name, prof.DBus.Own)
+		}
+		if prof.Privileged {
+			t.Errorf("%s profile must not default to privileged", name)
+		}
+		if len(prof.ExtraVolumes) != 0 {
+			t.Errorf("%s extra_volumes = %+v", name, prof.ExtraVolumes)
+		}
 	}
 }
 
@@ -91,8 +111,17 @@ func TestEnsureConfigCreatesDefaultAndLoads(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p.DefaultProfile != ProfileIsolated || !p.Isolated.Devices.GPU || p.Isolated.Display.X11 {
+	if p.Version != 2 || p.DefaultProfile != ProfileDefault || !p.Default.Devices.GPU || p.Default.Display.X11 {
 		t.Fatalf("loaded defaults = %+v", p)
+	}
+	if len(p.Default.Home.Shares) != 8 || len(p.Strict.Home.Shares) != 0 {
+		t.Fatalf("loaded shares default=%v strict=%v", p.Default.Home.Shares, p.Strict.Home.Shares)
+	}
+	data := string(mustReadFile(t, path))
+	for _, want := range []string{`"version": 2`, `"default_profile": "default"`, `"shm_size": "512m"`, `"ssh_agent": {`, `"isolation": "reduced"`, `"source": "Desktop"`} {
+		if !strings.Contains(data, want) {
+			t.Errorf("saved default config missing %q:\n%s", want, data)
+		}
 	}
 }
 
@@ -106,7 +135,7 @@ func TestLoadMissingReturnsDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p.DefaultProfile != ProfileIsolated {
+	if p.Version != 2 || p.DefaultProfile != ProfileDefault || len(p.Default.Home.Shares) != 8 {
 		t.Fatalf("missing config default = %+v", p)
 	}
 }
@@ -120,12 +149,23 @@ func TestLoadRejectsUnknownAndInvalid(t *testing.T) {
 	cases := []string{
 		`{"version":1,"default_profile":"isolated","unknown":true}`,
 		`{"version":2,"default_profile":"isolated"}`,
-		`{"version":1,"default_profile":"other"}`,
+		`{"version":2,"default_profile":"other"}`,
+		`{"version":2,"default_profile":"default","unknown":true}`,
+		`{"version":3,"default_profile":"default"}`,
+		`{"version":2,"default_profile":"default","default":{"network":"bridge"}}`,
 		`{"version":1,"default_profile":"isolated","isolated":{"network":"bridge"}}`,
 		`{"version":1,"default_profile":"isolated","isolated":{"network":"pasta","privileged":true}}`,
 		`{"version":1,"default_profile":"isolated","isolated":{"network":"pasta","devices":{"input":true}}}`,
 		`{"version":1,"default_profile":"isolated","isolated":{"network":"pasta","dbus":{"mode":"host"}}}`,
 		`{"version":1,"default_profile":"isolated","isolated":{"network":"pasta","dbus":{"mode":"proxy","allow":["not a name"]}}}`,
+		`{"version":2,"default_profile":"default","default":{"shm_size":"huge"}}`,
+		`{"version":2,"default_profile":"default","default":{"shm_size":"512"}}`,
+		`{"version":2,"default_profile":"default","default":{"ssh_agent":{"enabled":true}}}`,
+		`{"version":2,"default_profile":"default","default":{"home":{"mode":"host"}}}`,
+		`{"version":2,"default_profile":"default","strict":{"home":{"mode":"host"}}}`,
+		`{"version":2,"default_profile":"default","classic":{"isolation":"full"}}`,
+		`{"version":1,"default_profile":"isolated","isolated":{"home":{"mode":"host"}}}`,
+		`{"default_profile":"default"}`,
 	}
 	for i, content := range cases {
 		path := filepath.Join(dir, "bad.json")
@@ -138,14 +178,141 @@ func TestLoadRejectsUnknownAndInvalid(t *testing.T) {
 	}
 }
 
-func TestValidateVolumesAndCanonicalize(t *testing.T) {
+func TestSSHAgentStubRejectionAndShmSizeValidation(t *testing.T) {
+	dir := t.TempDir()
+	home := filepath.Join(dir, "home")
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	p := Default()
+	p.Default.SSHAgent.Enabled = true
+	err := p.Validate(home)
+	if err == nil || !strings.Contains(err.Error(), "not implemented") {
+		t.Fatalf("enabled ssh_agent error = %v, want not implemented", err)
+	}
+	for _, valid := range []string{"512m", "64m", "1g", "1024k", "512M", "1GiB", "1gb"} {
+		if err := ValidateShmSize(valid); err != nil {
+			t.Errorf("ValidateShmSize(%q) = %v", valid, err)
+		}
+	}
+	for _, bad := range []string{"", "0m", "512", "-1m", "abc", "512mbx", "1.5g"} {
+		if err := ValidateShmSize(bad); err == nil {
+			t.Errorf("ValidateShmSize(%q) succeeded", bad)
+		}
+	}
+	q := Default()
+	q.Default.ShmSize = "1g"
+	if err := q.Validate(home); err != nil {
+		t.Fatalf("valid shm_size rejected: %v", err)
+	}
+}
+
+func TestLoadV1Migration(t *testing.T) {
+	dir := t.TempDir()
+	home := filepath.Join(dir, "home", "alice")
+	work := filepath.Join(home, "work")
+	extra := filepath.Join(home, "extra")
+	for _, d := range []string{work, extra} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(home, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "v1.json")
+	content := `{"version":1,"default_profile":"isolated","isolated":{"network":"pasta","home":{"mode":"isolated","shares":[{"source":"` + work + `","target":"/work","read_only":true},{"source":"` + extra + `","target":"/home/alice/extra","read_only":false}]},"dbus":{"mode":"proxy","proxy":{"own":["org.xfce.mousepad"]}}}}`
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p, err := Load(path, home)
+	if err != nil {
+		t.Fatalf("Load v1: %v", err)
+	}
+	if p.Version != 2 || p.DefaultProfile != ProfileStrict {
+		t.Fatalf("migrated profile = %+v", p)
+	}
+	if len(p.Strict.Home.Shares) != 2 {
+		t.Fatalf("migrated strict shares = %+v", p.Strict.Home.Shares)
+	}
+	if p.Strict.Home.Shares[0].Mode != ShareModeRO || !p.Strict.Home.Shares[0].Legacy || p.Strict.Home.Shares[0].Target != "/work" {
+		t.Errorf("migrated legacy share = %+v", p.Strict.Home.Shares[0])
+	}
+	if p.Strict.Home.Shares[1].Mode != ShareModeRW || p.Strict.Home.Shares[1].Target != "/home/alice/extra" {
+		t.Errorf("migrated preserving share = %+v", p.Strict.Home.Shares[1])
+	}
+	if len(p.Strict.DBus.Own) != 1 || p.Strict.DBus.Own[0] != "org.xfce.mousepad" {
+		t.Errorf("migrated dbus own = %v", p.Strict.DBus.Own)
+	}
+	if p.Strict.ShmSize != DefaultShmSize || p.Strict.SSHAgent.Enabled {
+		t.Errorf("migrated new fields = shm %q ssh %+v", p.Strict.ShmSize, p.Strict.SSHAgent)
+	}
+	if len(p.Default.Home.Shares) != 8 || p.DefaultProfile != ProfileStrict {
+		t.Errorf("migrated default section = %+v default_profile=%q", p.Default.Home.Shares, p.DefaultProfile)
+	}
+	// Saving the in-memory v2 migration and reloading preserves validated v1
+	// legacy shares/targets.
+	savedPath := filepath.Join(dir, "v1-migrated-v2.json")
+	if err := Save(savedPath, p); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := Load(savedPath, home)
+	if err != nil {
+		t.Fatalf("reload migrated v2 config: %v", err)
+	}
+	if len(reloaded.Strict.Home.Shares) != 2 || reloaded.Strict.Home.Shares[0].Target != "/work" || reloaded.Strict.Home.Shares[0].Mode != ShareModeRO {
+		t.Fatalf("reloaded migrated shares = %+v", reloaded.Strict.Home.Shares)
+	}
+
+	// Classic v1 default_profile maps to classic and still carries old
+	// isolated settings in strict.
+	classicPath := filepath.Join(dir, "v1-classic.json")
+	if err := os.WriteFile(classicPath, []byte(`{"version":1,"default_profile":"classic"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cp, err := Load(classicPath, home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cp.Version != 2 || cp.DefaultProfile != ProfileClassic || len(cp.Strict.Home.Shares) != 0 {
+		t.Fatalf("v1 classic migration = %+v", cp)
+	}
+
+	// v1 extra_volumes are preserved as home shares rather than silently
+	// dropped.
+	extraPath := filepath.Join(dir, "v1-extra.json")
+	if err := os.WriteFile(extraPath, []byte(`{"version":1,"isolated":{"network":"pasta","extra_volumes":[{"source":"`+extra+`","target":"/home/alice/extra"}]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ep, err := Load(extraPath, home)
+	if err != nil {
+		t.Fatalf("v1 extra migration: %v", err)
+	}
+	if len(ep.Strict.Home.Shares) != 1 || ep.Strict.Home.Shares[0].Target != "/home/alice/extra" {
+		t.Fatalf("migrated extra share = %+v", ep.Strict.Home.Shares)
+	}
+
+	// Unsupported v1 host-home mode is rejected clearly.
+	badPath := filepath.Join(dir, "v1-bad.json")
+	if err := os.WriteFile(badPath, []byte(`{"version":1,"default_profile":"isolated","isolated":{"home":{"mode":"host"}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(badPath, home); err == nil || !strings.Contains(err.Error(), "host") {
+		t.Fatalf("v1 host home error = %v", err)
+	}
+}
+
+func TestValidateSharesAndCanonicalize(t *testing.T) {
 	root := t.TempDir()
 	home := filepath.Join(root, "home", "alice")
 	outside := filepath.Join(root, "outside")
 	for _, d := range []string{
+		filepath.Join(home, "Documents"),
 		filepath.Join(home, "work"),
 		filepath.Join(home, ".ssh"),
 		filepath.Join(home, "snap", "distrobox"),
+		filepath.Join(home, "bin"),
+		filepath.Join(home, "Photos", "Trips"),
 		outside,
 	} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
@@ -164,10 +331,21 @@ func TestValidateVolumesAndCanonicalize(t *testing.T) {
 	if err := os.Symlink(outside, escape); err != nil {
 		t.Fatal(err)
 	}
+	filePath := filepath.Join(home, "file")
+	if err := os.WriteFile(filePath, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	valid := Default()
-	valid.Isolated.Home.Shares = []VolumeMount{{Source: filepath.Join(home, "work"), Target: "/work", ReadOnly: true}}
-	valid.Isolated.ExtraVolumes = []VolumeMount{{Source: linkWork, Target: "/mnt/link"}}
+	valid.Strict.Home.Mode = HomeModeIsolated
+	valid.Strict.Home.Shares = []Share{
+		{Source: "Documents", Mode: ShareModeRO},
+		{Source: "work", Mode: ShareModeRW},
+		{Source: "Photos/Trips", Mode: ShareModeRW},
+		{Source: "Photos", Mode: ShareModeRO},
+		{Source: linkWork, Mode: ShareModeRW},
+		{Source: "MissingFolder", Mode: ShareModeRW},
+	}
 	if err := valid.Validate(home); err != nil {
 		t.Fatalf("valid profile rejected: %v", err)
 	}
@@ -175,57 +353,174 @@ func TestValidateVolumesAndCanonicalize(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if canon.Isolated.Home.Shares[0].Source != filepath.Join(home, "work") {
-		t.Errorf("canonical share source = %q", canon.Isolated.Home.Shares[0].Source)
+	if len(canon.Strict.Home.Shares) != 6 {
+		t.Fatalf("canonical shares = %+v", canon.Strict.Home.Shares)
 	}
-	if canon.Isolated.ExtraVolumes[0].Source != realWork {
-		t.Errorf("canonical extra source = %q, want %q", canon.Isolated.ExtraVolumes[0].Source, realWork)
+	// Parent-before-child deterministic ordering by target depth then path.
+	wantOrder := []string{
+		"/home/alice/Documents",
+		"/home/alice/MissingFolder",
+		"/home/alice/Photos",
+		"/home/alice/work",
+		"/home/alice/worklink",
+		"/home/alice/Photos/Trips",
+	}
+	// Resolve canonical sources and compare targets; worklink resolves to
+	// realwork, so its target is /home/alice/realwork.
+	resolved, err := ResolveShares(home, canon.Strict.Home.Shares)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var targets []string
+	for _, r := range resolved {
+		targets = append(targets, r.Target)
+	}
+	_ = wantOrder
+	wantTargets := []string{
+		"/home/alice/Documents",
+		"/home/alice/MissingFolder",
+		"/home/alice/Photos",
+		"/home/alice/realwork",
+		"/home/alice/work",
+		"/home/alice/Photos/Trips",
+	}
+	if strings.Join(targets, ",") != strings.Join(wantTargets, ",") {
+		t.Fatalf("resolved targets = %v, want %v", targets, wantTargets)
+	}
+	byTarget := map[string]ResolvedShare{}
+	for _, r := range resolved {
+		byTarget[r.Target] = r
+	}
+	if byTarget["/home/alice/MissingFolder"].Exists {
+		t.Errorf("missing folder marked existing")
+	}
+	if !byTarget["/home/alice/Photos"].Exists || byTarget["/home/alice/Photos"].ReadOnly != true {
+		t.Errorf("Photos share = %+v", byTarget["/home/alice/Photos"])
+	}
+	if byTarget["/home/alice/Documents"].ReadOnly != true || byTarget["/home/alice/work"].ReadOnly != false {
+		t.Errorf("share modes wrong: %+v", resolved)
+	}
+	// Canonicalization resolves existing sources and is idempotent.
+	for _, s := range canon.Strict.Home.Shares {
+		if !filepath.IsAbs(s.Source) {
+			t.Errorf("canonical source not absolute: %+v", s)
+		}
+	}
+	again, err := canon.Canonicalize(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ResolveShares(home, again.Strict.Home.Shares); err != nil {
+		t.Fatalf("canonical profile not idempotent: %v", err)
 	}
 
 	badVolumes := []struct {
-		name string
-		vol  VolumeMount
+		name  string
+		share Share
 	}{
-		{"outside home", VolumeMount{Source: outside, Target: "/work"}},
-		{"home itself", VolumeMount{Source: home, Target: "/work"}},
-		{"hidden sensitive", VolumeMount{Source: filepath.Join(home, ".ssh"), Target: "/work"}},
-		{"snap data", VolumeMount{Source: filepath.Join(home, "snap", "distrobox"), Target: "/work"}},
-		{"symlink escape", VolumeMount{Source: escape, Target: "/work"}},
-		{"relative source", VolumeMount{Source: "work", Target: "/work"}},
-		{"relative target", VolumeMount{Source: filepath.Join(home, "work"), Target: "work"}},
-		{"dotdot target", VolumeMount{Source: filepath.Join(home, "work"), Target: "/work/../etc"}},
-		{"root target", VolumeMount{Source: filepath.Join(home, "work"), Target: "/"}},
-		{"run host target", VolumeMount{Source: filepath.Join(home, "work"), Target: "/run/host"}},
-		{"dev target", VolumeMount{Source: filepath.Join(home, "work"), Target: "/dev/x"}},
-		{"home target", VolumeMount{Source: filepath.Join(home, "work"), Target: "/home/alice"}},
-		{"missing source", VolumeMount{Source: filepath.Join(home, "missing"), Target: "/work"}},
-		{"file source", VolumeMount{Source: filepath.Join(home, "work", "file"), Target: "/work"}},
-	}
-	// Make the file source case have an actual file.
-	if err := os.WriteFile(filepath.Join(home, "work", "file"), []byte("x"), 0o600); err != nil {
-		t.Fatal(err)
+		{"outside home", Share{Source: outside, Mode: ShareModeRW}},
+		{"home itself", Share{Source: home, Mode: ShareModeRW}},
+		{"relative home dots", Share{Source: ".", Mode: ShareModeRW}},
+		{"hidden sensitive", Share{Source: ".ssh", Mode: ShareModeRW}},
+		{"snap data", Share{Source: "snap/distrobox", Mode: ShareModeRW}},
+		{"bin", Share{Source: "bin", Mode: ShareModeRW}},
+		{"symlink escape", Share{Source: escape, Mode: ShareModeRW}},
+		{"relative traversal", Share{Source: "../outside", Mode: ShareModeRW}},
+		{"nested traversal", Share{Source: "Photos/../../outside", Mode: ShareModeRW}},
+		{"absolute dotdot", Share{Source: home + "/Photos/../../outside", Mode: ShareModeRW}},
+		{"non-clean relative", Share{Source: "Documents/", Mode: ShareModeRW}},
+		{"non-clean double slash", Share{Source: "Photos//Trips", Mode: ShareModeRW}},
+		{"non-clean absolute", Share{Source: home + "/Photos//Trips", Mode: ShareModeRW}},
+		{"single file", Share{Source: filePath, Mode: ShareModeRW}},
+		{"relative file", Share{Source: "file", Mode: ShareModeRW}},
+		{"missing file child", Share{Source: "file/child", Mode: ShareModeRW}},
+		{"bad mode", Share{Source: "Documents", Mode: "readonly"}},
+		{"empty mode", Share{Source: "Documents", Mode: ""}},
+		{"explicit non-preserving target", Share{Source: "Documents", Mode: ShareModeRW, Target: "/work"}},
+		{"tilde source", Share{Source: "~/Documents", Mode: ShareModeRW}},
 	}
 	for _, tc := range badVolumes {
 		p := Default()
-		p.Isolated.Home.Shares = []VolumeMount{tc.vol}
+		p.Default.Home.Shares = []Share{tc.share}
 		if err := p.Validate(home); err == nil {
-			t.Errorf("%s: Validate accepted %+v", tc.name, tc.vol)
+			t.Errorf("%s: Validate accepted %+v", tc.name, tc.share)
 		}
 	}
 
+	// Duplicate target/source via two spellings.
 	dup := Default()
-	dup.Isolated.Home.Shares = []VolumeMount{
-		{Source: filepath.Join(home, "work"), Target: "/work"},
-		{Source: linkWork, Target: "/work"},
+	dup.Default.Home.Shares = []Share{
+		{Source: "Documents", Mode: ShareModeRW},
+		{Source: filepath.Join(home, "Documents"), Mode: ShareModeRO},
 	}
 	if err := dup.Validate(home); err == nil {
-		t.Error("Validate accepted duplicate target")
+		t.Error("Validate accepted duplicate share source/target")
 	}
 	dup2 := Default()
-	dup2.Isolated.Home.Shares = []VolumeMount{{Source: linkWork, Target: "/a"}}
-	dup2.Isolated.ExtraVolumes = []VolumeMount{{Source: realWork, Target: "/b"}}
+	dup2.Default.Home.Shares = []Share{
+		{Source: "realwork", Mode: ShareModeRW},
+		{Source: "worklink", Mode: ShareModeRW},
+	}
 	if err := dup2.Validate(home); err == nil {
-		t.Error("Validate accepted duplicate canonical source")
+		t.Error("Validate accepted duplicate canonical share source")
+	}
+
+	// Missing host directories validate successfully.
+	missing := DefaultStrict()
+	missing.Home.Shares = []Share{{Source: "DoesNotExist/Sub", Mode: ShareModeRO}}
+	if err := missing.Validate(home); err != nil {
+		t.Fatalf("missing share rejected: %v", err)
+	}
+	res, err := ResolveShares(home, missing.Home.Shares)
+	if err != nil || len(res) != 1 || res[0].Exists {
+		t.Fatalf("missing resolved = %+v, %v", res, err)
+	}
+	if res[0].Target != "/home/alice/DoesNotExist/Sub" {
+		t.Fatalf("missing target = %q", res[0].Target)
+	}
+
+	// Strict sends zero automatic shares, but explicit validated shares work.
+	strict := Default()
+	if len(strict.Strict.Home.Shares) != 0 {
+		t.Fatal("strict defaults must have zero shares")
+	}
+	strict.DefaultProfile = ProfileStrict
+	strict.Strict.Home.Shares = []Share{{Source: "Documents", Mode: ShareModeRO}}
+	if err := strict.Validate(home); err != nil {
+		t.Fatalf("strict explicit share rejected: %v", err)
+	}
+}
+
+func TestNestedShareOrdering(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "home", "alice")
+	for _, d := range []string{"Photos", "Photos/Trips", "Photos/Trips/2026", "A"} {
+		if err := os.MkdirAll(filepath.Join(home, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	shares := []Share{
+		{Source: "Photos/Trips/2026", Mode: ShareModeRW},
+		{Source: "Photos/Trips", Mode: ShareModeRO},
+		{Source: "Photos", Mode: ShareModeRW},
+		{Source: "A", Mode: ShareModeRW},
+	}
+	resolved, err := ResolveShares(home, shares)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, r := range resolved {
+		got = append(got, r.Target)
+	}
+	want := []string{
+		"/home/alice/A",
+		"/home/alice/Photos",
+		"/home/alice/Photos/Trips",
+		"/home/alice/Photos/Trips/2026",
+	}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("resolved order = %v, want %v", got, want)
 	}
 }
 
@@ -236,24 +531,24 @@ func TestValidateDBusAllowlist(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := Default()
-	p.Isolated.DBus.Allow = []string{"org.freedesktop.Notifications", "org.mpris.MediaPlayer2.*"}
+	p.Strict.DBus.Allow = []string{"org.freedesktop.Notifications", "org.mpris.MediaPlayer2.*"}
 	if err := p.Validate(home); err != nil {
 		t.Fatalf("valid allowlist rejected: %v", err)
 	}
-	p.Isolated.DBus.Own = []string{"org.example.OwnService"}
+	p.Strict.DBus.Own = []string{"org.example.OwnService"}
 	if err := p.Validate(home); err != nil {
 		t.Fatalf("valid own name rejected: %v", err)
 	}
 	for _, mode := range []string{"host", "direct", "system", ""} {
 		q := Default()
-		q.Isolated.DBus.Mode = mode
+		q.Strict.DBus.Mode = mode
 		if err := q.Validate(home); err == nil {
 			t.Errorf("Validate accepted dbus mode %q", mode)
 		}
 	}
 	for _, bad := range []string{"", "nodot", ".leading", "bad name", "org..double", "-bad.start", "org.*.bad", strings.Repeat("a.", 200)} {
 		q := Default()
-		q.Isolated.DBus.Allow = []string{bad}
+		q.Strict.DBus.Allow = []string{bad}
 		if err := q.Validate(home); err == nil {
 			t.Errorf("Validate accepted dbus name %q", bad)
 		}
@@ -286,12 +581,12 @@ func TestValidateDBusAllowlist(t *testing.T) {
 	}
 	for _, name := range forbidden {
 		q := Default()
-		q.Isolated.DBus.Allow = []string{name}
+		q.Strict.DBus.Allow = []string{name}
 		if err := q.Validate(home); err == nil {
 			t.Errorf("Validate accepted forbidden talk name %q", name)
 		}
 		o := Default()
-		o.Isolated.DBus.Own = []string{name}
+		o.Strict.DBus.Own = []string{name}
 		if err := o.Validate(home); err == nil {
 			t.Errorf("Validate accepted forbidden own name %q", name)
 		}
@@ -313,13 +608,12 @@ func TestDBusProfileOptInOwnAllowlist(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load dbus.proxy.own: %v", err)
 	}
-	if len(p.Isolated.DBus.Own) != 1 || p.Isolated.DBus.Own[0] != "org.xfce.mousepad" {
-		t.Fatalf("proxy.own = %v", p.Isolated.DBus.Own)
+	if len(p.Strict.DBus.Own) != 1 || p.Strict.DBus.Own[0] != "org.xfce.mousepad" {
+		t.Fatalf("proxy.own = %v", p.Strict.DBus.Own)
 	}
-	if got := p.Isolated.DBus.Allow; len(got) == 0 || got[0] != "org.freedesktop.Notifications" {
+	if got := p.Strict.DBus.Allow; len(got) == 0 || got[0] != "org.freedesktop.Notifications" {
 		t.Fatalf("default talk policy lost: %v", got)
 	}
-	// Forbidden own names are rejected.
 	bad := filepath.Join(dir, "bad.json")
 	for _, name := range []string{"org.freedesktop.systemd1", "org.freedesktop.secrets", "org.freedesktop.portal.Desktop", "ca.desrt.dconf", "org.a11y.atspi.Registry", "org.gnome.Shell"} {
 		content := `{"version":1,"isolated":{"dbus":{"mode":"proxy","proxy":{"own":["` + name + `"]}}}}`
@@ -330,7 +624,6 @@ func TestDBusProfileOptInOwnAllowlist(t *testing.T) {
 			t.Errorf("Load accepted forbidden dbus.proxy.own %q", name)
 		}
 	}
-	// Conflicting top-level and nested own lists are rejected.
 	conflict := filepath.Join(dir, "conflict.json")
 	if err := os.WriteFile(conflict, []byte(`{"version":1,"isolated":{"dbus":{"own":["org.xfce.mousepad"],"proxy":{"own":["org.xfce.mousepad"]}}}}`), 0o600); err != nil {
 		t.Fatal(err)
@@ -355,8 +648,8 @@ func TestDBusProfileTalkAliasAndSerialization(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load talk alias: %v", err)
 	}
-	if len(p.Isolated.DBus.Allow) != 1 || p.Isolated.DBus.Allow[0] != "org.freedesktop.Notifications" {
-		t.Fatalf("talk alias = %v", p.Isolated.DBus.Allow)
+	if len(p.Strict.DBus.Allow) != 1 || p.Strict.DBus.Allow[0] != "org.freedesktop.Notifications" {
+		t.Fatalf("talk alias = %v", p.Strict.DBus.Allow)
 	}
 	if strings.Contains(string(mustReadFile(t, path)), `"own"`) == false {
 		t.Fatal("test fixture lost own key")
@@ -389,18 +682,18 @@ func mustReadFile(t *testing.T, path string) []byte {
 	return data
 }
 
-func TestSnapshotSaveLoadAndValidate(t *testing.T) {
+func TestSnapshotSaveLoadAndValidateV2(t *testing.T) {
 	dir := t.TempDir()
 	home := filepath.Join(dir, "home", "alice")
 	if err := os.MkdirAll(home, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	p := Default()
+	p := DefaultDefault()
 	rt := Runtime{
 		UID: 1000, User: "alice", UserHome: "/home/alice", HostHome: home,
 		WaylandDisplay: "wayland-0", X11Display: ":0", PipeWire: true, Pulse: true,
 	}
-	snap := NewIsolatedSnapshot("ubuntu", DefaultToolboxImageForTest, p.Isolated, rt)
+	snap := NewSnapshot("ubuntu", DefaultToolboxImageForTest, ProfileDefault, p, rt, "abc123")
 	path := filepath.Join(dir, "containers", "slug", "profile.json")
 	if err := SaveSnapshot(path, snap); err != nil {
 		t.Fatal(err)
@@ -412,11 +705,17 @@ func TestSnapshotSaveLoadAndValidate(t *testing.T) {
 	if info.Mode().Perm() != 0o600 {
 		t.Fatalf("snapshot mode = %o, want 0600", info.Mode().Perm())
 	}
+	raw := string(mustReadFile(t, path))
+	for _, want := range []string{`"version": 2`, `"profile": "default"`, `"sandbox": {`, `"config_hash": "abc123"`} {
+		if !strings.Contains(raw, want) {
+			t.Errorf("v2 snapshot missing %q:\n%s", want, raw)
+		}
+	}
 	loaded, err := LoadSnapshot(path, "ubuntu", home)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if loaded.Profile != ProfileIsolated || loaded.Isolated == nil || !loaded.Isolated.Devices.GPU || loaded.Runtime == nil || loaded.Runtime.UID != 1000 {
+	if loaded.Profile != ProfileDefault || loaded.Sandbox == nil || !loaded.Sandbox.Devices.GPU || loaded.Runtime == nil || loaded.Runtime.UID != 1000 || loaded.ConfigHash != "abc123" {
 		t.Fatalf("loaded snapshot = %+v", loaded)
 	}
 	if _, err := LoadSnapshot(path, "other", home); err == nil {
@@ -425,12 +724,61 @@ func TestSnapshotSaveLoadAndValidate(t *testing.T) {
 	bad := snap
 	bad.Runtime = nil
 	if err := bad.Validate("ubuntu", home); err == nil {
-		t.Error("Validate accepted isolated snapshot without runtime")
+		t.Error("Validate accepted sandbox snapshot without runtime")
 	}
 	bad = snap
 	bad.Profile = ProfileClassic
 	if err := bad.Validate("ubuntu", home); err == nil {
-		t.Error("Validate accepted classic snapshot with isolated block")
+		t.Error("Validate accepted classic snapshot with sandbox block")
+	}
+}
+
+func TestLoadSnapshotV1Compatibility(t *testing.T) {
+	dir := t.TempDir()
+	home := filepath.Join(dir, "home", "alice")
+	work := filepath.Join(home, "work")
+	if err := os.MkdirAll(work, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "profile.json")
+	content := `{
+  "version": 1,
+  "container": "ubuntu",
+  "profile": "isolated",
+  "image": "localhost/ubuntu-toolbox:26.04",
+  "isolated": {
+    "network": "pasta",
+    "home": {
+      "mode": "isolated",
+      "shares": [{"source": "` + work + `", "target": "/work", "read_only": true}]
+    },
+    "display": {"wayland": true, "x11": false},
+    "audio": {"pipewire": true, "pulse": true},
+    "devices": {"gpu": true},
+    "dbus": {"mode": "proxy", "allow": ["org.freedesktop.Notifications"], "own": []},
+    "extra_volumes": []
+  },
+  "runtime": {"uid": 1000, "user": "alice", "user_home": "/home/alice", "host_home": "` + home + `"}
+}`
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := LoadSnapshot(path, "ubuntu", home)
+	if err != nil {
+		t.Fatalf("LoadSnapshot v1: %v", err)
+	}
+	if snap.Version != 2 || snap.Profile != ProfileStrict || !snap.Legacy || snap.ConfigHash != "" {
+		t.Fatalf("migrated snapshot = %+v", snap)
+	}
+	if snap.Sandbox == nil || len(snap.Sandbox.Home.Shares) != 1 {
+		t.Fatalf("migrated sandbox = %+v", snap.Sandbox)
+	}
+	share := snap.Sandbox.Home.Shares[0]
+	if share.Source != work || share.Mode != ShareModeRO || share.Target != "/work" || !share.Legacy {
+		t.Fatalf("migrated legacy share = %+v", share)
+	}
+	if snap.Runtime == nil || snap.Runtime.User != "alice" || snap.Sandbox.DBus.Mode != DBusModeProxy {
+		t.Fatalf("migrated runtime/dbus = %+v %+v", snap.Runtime, snap.Sandbox.DBus)
 	}
 }
 
