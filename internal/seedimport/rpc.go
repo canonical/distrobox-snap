@@ -132,13 +132,27 @@ func (c *Client) EnsureResponse(ctx context.Context, image, container string) (R
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return Response{}, ctxErr
 		}
+		// A service rejecting the peer can write its error response and
+		// close before our request write finishes. Read any response the
+		// service already sent before reporting the write failure.
+		if resp, rerr := readResponse(conn); rerr == nil {
+			return resp, nil
+		}
 		return Response{}, fmt.Errorf("write seed-import request: %w", err)
 	}
-	line, err := readRPCLine(conn)
+	resp, err := readResponse(conn)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return Response{}, ctxErr
 		}
+		return Response{}, err
+	}
+	return resp, nil
+}
+
+func readResponse(conn net.Conn) (Response, error) {
+	line, err := readRPCLine(conn)
+	if err != nil {
 		return Response{}, fmt.Errorf("read seed-import response: %w", err)
 	}
 	var resp Response

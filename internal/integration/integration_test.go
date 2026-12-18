@@ -398,18 +398,12 @@ func TestEndToEndRawModeResizeExit(t *testing.T) {
 	pc := newPTYClient(t, d.path, defaultClientEnv(), 24, 80)
 	pc.waitRaw(3 * time.Second)
 
-	pc.send("echo MARKER-42; stty size; env\n")
-	out := pc.waitOutput("MARKER-42", 3*time.Second)
+	pc.send("echo MARKER-42; stty size; env; echo ENVEND\n")
+	pc.waitOutput("MARKER-42", 3*time.Second)
 	pc.waitOutput("24 80", 3*time.Second)
-	// Wait for env output lines too.
-	deadline := time.Now().Add(3 * time.Second)
-	for !strings.Contains(pc.output(), "TERM=xterm-256color") {
-		if time.Now().After(deadline) {
-			t.Fatalf("env output missing TERM; output:\n%s", pc.output())
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	out = pc.output()
+	// Wait for the end marker: with a large inherited environment the
+	// output arrives in several PTY chunks after TERM is already visible.
+	out := pc.waitOutput("ENVEND", 3*time.Second)
 	for _, want := range []string{
 		"COLORTERM=truecolor", "LANG=en_US.UTF-8", "LC_ALL=C.UTF-8",
 		"DISPLAY=:0",
